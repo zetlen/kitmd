@@ -38,7 +38,9 @@ pub fn print_image<W: Write>(
         if first {
             write!(writer, "\x1b_Ga=T,f=100,t=d,q=2")?;
             if let Some(cols) = placement.width_cols.filter(|cols| *cols > 0) {
-                let rows = rows_for_columns(cols, image.width, image.height);
+                let g = crate::terminal_geometry::TerminalGeometry::current();
+                let cell_aspect = g.cell_height_px as f32 / g.cell_width_px as f32;
+                let rows = rows_for_columns(cols, image.width, image.height, cell_aspect);
                 write!(writer, ",c={cols},r={rows}")?;
             }
             write!(writer, ",m={more};")?;
@@ -55,11 +57,11 @@ pub fn print_image<W: Write>(
     Ok(())
 }
 
-fn rows_for_columns(columns: u16, width: u32, height: u32) -> u16 {
+fn rows_for_columns(columns: u16, width: u32, height: u32, cell_aspect: f32) -> u16 {
     if width == 0 || height == 0 {
         return 1;
     }
-    let rows = (columns as f32 * height as f32 / width as f32 / 2.0).ceil();
+    let rows = (columns as f32 * height as f32 / width as f32 / cell_aspect).ceil();
     rows.clamp(1.0, u16::MAX as f32) as u16
 }
 
@@ -72,8 +74,10 @@ mod tests {
 
     #[test]
     fn rows_scale_from_image_aspect() {
-        assert_eq!(rows_for_columns(80, 800, 400), 20);
-        assert_eq!(rows_for_columns(80, 400, 800), 80);
+        assert_eq!(rows_for_columns(80, 800, 400, 2.0), 20);
+        assert_eq!(rows_for_columns(80, 400, 800, 2.0), 80);
+        // 15x38 px cells (Ghostty): fewer rows than the 1:2 assumption gives would squash the image.
+        assert_eq!(rows_for_columns(149, 2040, 894, 38.0 / 15.0), 26);
     }
 
     #[test]
