@@ -189,19 +189,10 @@ fn load_settings(args: &Args) -> Result<RenderSettings> {
     for warning in warnings {
         eprintln!("kitmd: {warning}");
     }
-    let defaults = Sizes::default();
-    let s = &config.sizes;
-    let sizes = Sizes {
-        prose: s.prose.unwrap_or(defaults.prose),
-        h: [
-            s.h1.unwrap_or(defaults.h[0]),
-            s.h2.unwrap_or(defaults.h[1]),
-            s.h3.unwrap_or(defaults.h[2]),
-            s.h4.unwrap_or(defaults.h[3]),
-            s.h5.unwrap_or(defaults.h[4]),
-            s.h6.unwrap_or(defaults.h[5]),
-        ],
-    };
+    let (sizes, size_warnings) = sizes_from_config(&config.sizes);
+    for warning in size_warnings {
+        eprintln!("kitmd: {warning}");
+    }
     Ok(RenderSettings {
         width_cols: args.width_cols,
         theme: resolve_theme(
@@ -215,6 +206,33 @@ fn load_settings(args: &Args) -> Result<RenderSettings> {
         sizes,
         syntax_theme: args.syntax_theme.clone().or(config.syntax_theme),
     })
+}
+
+/// A size of zero breaks text layout and a negative one never finishes it, so
+/// only finite positive multipliers are used.
+fn sizes_from_config(config: &config::SizesConfig) -> (Sizes, Vec<String>) {
+    let defaults = Sizes::default();
+    let mut warnings = Vec::new();
+    let mut pick = |name: &str, value: Option<f32>, default: f32| match value {
+        Some(v) if v.is_finite() && v > 0.0 => v,
+        Some(v) => {
+            warnings.push(format!("sizes.{name} = {v} is not a positive number; using {default}"));
+            default
+        }
+        None => default,
+    };
+    let sizes = Sizes {
+        prose: pick("prose", config.prose, defaults.prose),
+        h: [
+            pick("h1", config.h1, defaults.h[0]),
+            pick("h2", config.h2, defaults.h[1]),
+            pick("h3", config.h3, defaults.h[2]),
+            pick("h4", config.h4, defaults.h[3]),
+            pick("h5", config.h5, defaults.h[4]),
+            pick("h6", config.h6, defaults.h[5]),
+        ],
+    };
+    (sizes, warnings)
 }
 
 /// Columns the page spans: `--width-cols` when given, never wider than the
@@ -515,6 +533,34 @@ mod tests {
             resolve_theme(Some(ThemeArg::Auto), None, true, || Some((255, 255, 255))),
             ThemeMode::Dark
         );
+    }
+
+    #[test]
+    fn sizes_that_are_not_positive_numbers_fall_back_to_the_defaults_with_a_warning() {
+        let config = config::SizesConfig {
+            prose: Some(0.0),
+            h1: Some(-1.0),
+            h2: Some(f32::NAN),
+            h3: Some(f32::INFINITY),
+            ..config::SizesConfig::default()
+        };
+        let (sizes, warnings) = sizes_from_config(&config);
+        let defaults = Sizes::default();
+        assert_eq!(sizes.prose, defaults.prose);
+        assert_eq!(&sizes.h[..3], &defaults.h[..3]);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].contains("prose"));
+    }
+
+    #[test]
+    fn valid_sizes_are_used_as_given() {
+        let config = config::SizesConfig {
+            h4: Some(1.5),
+            ..config::SizesConfig::default()
+        };
+        let (sizes, warnings) = sizes_from_config(&config);
+        assert_eq!(sizes.h[3], 1.5);
+        assert!(warnings.is_empty());
     }
 
     #[test]
