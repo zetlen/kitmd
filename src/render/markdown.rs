@@ -94,15 +94,7 @@ pub fn render_markdown_document(
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
 ) -> Result<Vec<Block>> {
-    let (blocks, renderer) = parse_blocks(input, base_dir, options)?;
-    let cell_height = options.layout.cell_height_px;
-    Ok(blocks
-        .into_iter()
-        .map(|block| match block {
-            Block::Painted(image) => Block::Painted(pad_rows(image, cell_height, renderer.page_bg())),
-            code => code,
-        })
-        .collect())
+    Ok(parse_blocks(input, base_dir, options, true)?.0)
 }
 
 /// One opaque image for a PNG file. Code blocks are painted, because a file
@@ -116,7 +108,7 @@ pub fn render_markdown_document_image(
         transparent: false,
         ..options.clone()
     };
-    let (blocks, mut renderer) = parse_blocks(input, base_dir, &options)?;
+    let (blocks, mut renderer) = parse_blocks(input, base_dir, &options, false)?;
     let mut images: Vec<RgbaImage> = blocks
         .into_iter()
         .map(|block| match block {
@@ -136,13 +128,14 @@ fn render_markdown_blocks(
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
 ) -> Result<Vec<Block>> {
-    Ok(parse_blocks(input, base_dir, options)?.0)
+    Ok(parse_blocks(input, base_dir, options, false)?.0)
 }
 
 fn parse_blocks(
     input: &str,
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
+    pad_rows: bool,
 ) -> Result<(Vec<Block>, MarkdownRenderer)> {
     let arena = Arena::new();
     let input = preprocess_markdown_image_width_syntax(input);
@@ -150,6 +143,7 @@ fn parse_blocks(
     let theme = RenderTheme::for_mode(options.theme);
     let mut renderer =
         MarkdownRenderer::new(options.clone(), theme, base_dir.map(Path::to_path_buf));
+    renderer.pad_rows = pad_rows;
     let mut blocks = Vec::new();
     for child in root.children() {
         renderer.render_block(child, &mut blocks)?;
@@ -177,7 +171,18 @@ fn comrak_options() -> Options<'static> {
     options
 }
 
+/// Where a block sits: inside how many quotes, and how far list items indent it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Placement {
+    indent_px: u32,
+    quote_depth: u8,
+    in_list: bool,
+}
+
 struct MarkdownRenderer {
+    ctx: Placement,
+    /// Terminal output pads every painted block to whole cell rows.
+    pad_rows: bool,
     options: MarkdownRenderOptions,
     theme: RenderTheme,
     base_dir: Option<PathBuf>,
@@ -188,6 +193,8 @@ impl MarkdownRenderer {
     fn new(options: MarkdownRenderOptions, theme: RenderTheme, base_dir: Option<PathBuf>) -> Self {
         let fonts = options.fonts.clone();
         Self {
+            ctx: Placement::default(),
+            pad_rows: false,
             options,
             theme,
             base_dir,
@@ -203,18 +210,78 @@ impl MarkdownRenderer {
         }
     }
 
-    /// A transparent quote is split around code rows that have no background,
-    /// so a filled quote box would show the split.
-    fn quote_bg(&self) -> image::Rgba<u8> {
-        if self.options.transparent {
-            self.page_bg()
-        } else {
-            self.theme.blockquote_bg
-        }
+
+    /// Width available to the current block: the page minus quote bars and list indent.
+    fn page_width(&self) -> u32 {
+        self.options
+            .layout
+            .page_width_px()
+            .saturating_sub(self.inset_px())
+            .max(self.px(240))
     }
 
-    fn page_width(&self) -> u32 {
-        self.options.layout.page_width_px()
+    fn cell_width(&self) -> u32 {
+        self.options.layout.cell_width_px.max(1)
+    }
+
+    /// Two cells per quote level, matching the `▎ ` that code rows print.
+    fn quote_step_px(&self) -> u32 {
+        2 * self.cell_width()
+    }
+
+    /// One list level, rounded to whole cells so code in an item lines up with its text.
+    fn list_indent_px(&self) -> u32 {
+        u32::from(self.options.layout.indent_cols(self.px(46))) * self.cell_width()
+    }
+
+    fn inset_px(&self) -> u32 {
+        u32::from(self.ctx.quote_depth) * self.quote_step_px() + self.ctx.indent_px
+    }
+
+    fn push_painted(&self, blocks: &mut Vec<Block>, image: RgbaImage) {
+        blocks.push(Block::Painted(self.place(image)));
+    }
+
+    /// Pads to whole rows when printing to a terminal, moves the block right by
+    /// the current inset, and draws one bar per enclosing quote.
+    fn place(&self, image: RgbaImage) -> RgbaImage {
+        let image = if self.pad_rows {
+            pad_rows(image, self.options.layout.cell_height_px, self.page_bg())
+        } else {
+            image
+        };
+        let inset = self.inset_px();
+        if inset == 0 {
+            return image;
+        }
+        let mut canvas = Canvas::new(
+            self.options.layout.page_width_px(),
+            image.height(),
+            self.page_bg(),
+        );
+        canvas.overlay(inset as i32, 0, &image);
+        let margin = page_margin_px(&self.options.layout);
+        // ponytail: bars sit left of any list indent, like code rows print them;
+        // a quote inside a list item shows its bar at the page margin.
+        for level in 0..u32::from(self.ctx.quote_depth) {
+            canvas.fill_rect(
+                (margin + level * self.quote_step_px()) as i32,
+                0,
+                self.px(4).max(2),
+                image.height(),
+                self.theme.blockquote_bar,
+            );
+        }
+        canvas.into_image()
+    }
+
+    fn code(&self, language: Option<String>, text: &str) -> Block {
+        Block::Code(CodeBlock {
+            language,
+            text: text.to_string(),
+            indent_cols: self.options.layout.indent_cols(self.ctx.indent_px),
+            quote_depth: self.ctx.quote_depth,
+        })
     }
 
     /// Scales a pixel constant tuned at `DESIGN_PROSE_PX`.
@@ -240,6 +307,15 @@ impl MarkdownRenderer {
         self.options.layout.mono_px / self.options.layout.prose_px
     }
 
+    /// Quoted text is muted, as a quote's only cue besides its bar.
+    fn text_color(&self) -> image::Rgba<u8> {
+        if self.ctx.quote_depth > 0 {
+            self.theme.muted_text
+        } else {
+            self.theme.text
+        }
+    }
+
     fn content_width(&self) -> u32 {
         self.page_width().saturating_sub(self.px(48)).max(120)
     }
@@ -262,14 +338,15 @@ impl MarkdownRenderer {
                     span.style.bold = true;
                 }
                 let font_size = self.options.layout.heading_px(heading.level);
-                blocks.push(Block::Painted(self.text_block(
+                let image = self.text_block(
                     spans,
                     font_size,
                     font_size * 1.28,
                     self.px(22),
                     self.px(10),
                     true,
-                )));
+                );
+                self.push_painted(blocks, image);
             }
             NodeValue::Paragraph => {
                 let mut units = Vec::new();
@@ -278,40 +355,40 @@ impl MarkdownRenderer {
             }
             NodeValue::CodeBlock(code) => {
                 if code.info.trim().eq_ignore_ascii_case("mermaid") {
-                    blocks.push(Block::Painted(self.render_mermaid_block(&code.literal)));
+                    let image = self.render_mermaid_block(&code.literal);
+                    self.push_painted(blocks, image);
                 } else {
                     let language = code.info.split_whitespace().next().map(str::to_string);
-                    blocks.push(Block::Code(CodeBlock {
-                        language,
-                        text: code.literal.clone(),
-                        indent_cols: 0,
-                        quote_depth: 0,
-                    }));
+                    blocks.push(self.code(language, &code.literal));
                 }
             }
-            NodeValue::ThematicBreak => blocks.push(Block::Painted(self.rule_block())),
-            NodeValue::Table(table) => {
-                blocks.push(Block::Painted(self.table_block(node, &table.alignments)?))
+            NodeValue::ThematicBreak => {
+                let image = self.rule_block();
+                self.push_painted(blocks, image);
             }
-            NodeValue::BlockQuote => blocks.push(Block::Painted(self.blockquote_block(node))),
+            NodeValue::Table(table) => {
+                let image = self.table_block(node, &table.alignments)?;
+                self.push_painted(blocks, image);
+            }
+            NodeValue::BlockQuote => {
+                let saved = self.ctx;
+                self.ctx.quote_depth = saved.quote_depth.saturating_add(1);
+                let result = node
+                    .children()
+                    .try_for_each(|child| self.render_block(child, blocks));
+                self.ctx = saved;
+                result?;
+            }
             NodeValue::List(list) => self.render_list(node, *list, blocks)?,
             NodeValue::HtmlBlock(html) => {
                 if is_html_comment(&html.literal) {
                     return Ok(());
                 }
                 if let Some(image) = parse_html_image(&html.literal) {
-                    blocks.push(Block::Painted(self.image_block(
-                        &image.url,
-                        &image.alt,
-                        image.width_px,
-                    )));
+                    let image = self.image_block(&image.url, &image.alt, image.width_px);
+                    self.push_painted(blocks, image);
                 } else {
-                    blocks.push(Block::Code(CodeBlock {
-                        language: None,
-                        text: html.literal.clone(),
-                        indent_cols: 0,
-                        quote_depth: 0,
-                    }));
+                    blocks.push(self.code(None, &html.literal));
                 }
             }
             NodeValue::Document => {
@@ -339,16 +416,17 @@ impl MarkdownRenderer {
                 ParagraphUnit::Text(span) => pending_text.push(span),
                 ParagraphUnit::Image { url, alt, width_px } => {
                     if !pending_text.is_empty() {
-                        blocks.push(Block::Painted(
-                            self.paragraph_block(std::mem::take(&mut pending_text)),
-                        ));
+                        let image = self.paragraph_block(std::mem::take(&mut pending_text));
+                        self.push_painted(blocks, image);
                     }
-                    blocks.push(Block::Painted(self.image_block(&url, &alt, width_px)));
+                    let image = self.image_block(&url, &alt, width_px);
+                    self.push_painted(blocks, image);
                 }
             }
         }
         if !pending_text.is_empty() {
-            blocks.push(Block::Painted(self.paragraph_block(pending_text)));
+            let image = self.paragraph_block(pending_text);
+            self.push_painted(blocks, image);
         }
         Ok(())
     }
@@ -362,29 +440,49 @@ impl MarkdownRenderer {
         let mut ordinal = list.start.max(1);
         for item in node.children() {
             let marker = match list.list_type {
-                ListType::Bullet => "- ".to_string(),
+                ListType::Bullet => "\u{2022}".to_string(),
                 ListType::Ordered => {
-                    let marker = format!("{ordinal}. ");
+                    let marker = format!("{ordinal}.");
                     ordinal += 1;
                     marker
                 }
             };
-            let mut spans = vec![TextSpan {
-                text: marker,
-                style: TextStyle {
-                    bold: true,
-                    ..TextStyle::default()
-                },
-            }];
-            spans.extend(collect_rich_text(item));
-            blocks.push(Block::Painted(self.indented_text_block(
-                spans,
-                self.font_px(16.0),
-                self.line_px(22.0),
-                self.px(46),
-            )));
+            let start = blocks.len();
+            let saved = self.ctx;
+            self.ctx = Placement {
+                indent_px: saved.indent_px + self.list_indent_px(),
+                in_list: true,
+                ..saved
+            };
+            let result = item
+                .children()
+                .try_for_each(|child| self.render_block(child, blocks));
+            self.ctx = saved;
+            result?;
+
+            // The marker hangs in the indent left of the item's first painted block.
+            let marker = self.marker_block(&marker);
+            let marker = self.place(marker);
+            match blocks.get_mut(start) {
+                Some(Block::Painted(first)) => image::imageops::overlay(first, &marker, 0, 0),
+                _ => blocks.insert(start, Block::Painted(marker)),
+            }
         }
         Ok(())
+    }
+
+    fn marker_block(&mut self, marker: &str) -> RgbaImage {
+        let spans = vec![TextSpan {
+            text: marker.to_string(),
+            style: TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+        }];
+        let mut options = self.list_text_options();
+        // Clear, so laying it over the item's first block covers only the glyphs.
+        options.background = rgba(0, 0, 0, 0);
+        self.text.render_text_block(&spans, &options)
     }
 
     fn render_mermaid_block(&mut self, source: &str) -> RgbaImage {
@@ -403,6 +501,10 @@ impl MarkdownRenderer {
     }
 
     fn paragraph_block(&mut self, spans: Vec<TextSpan>) -> RgbaImage {
+        if self.ctx.in_list {
+            let options = self.list_text_options();
+            return self.text.render_text_block(&normalize_spans(spans), &options);
+        }
         self.text_block(
             spans,
             self.font_px(17.0),
@@ -431,7 +533,7 @@ impl MarkdownRenderer {
                 font_size,
                 line_height,
                 background: self.page_bg(),
-                default_color: self.theme.text,
+                default_color: self.text_color(),
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
@@ -441,30 +543,22 @@ impl MarkdownRenderer {
         )
     }
 
-    fn indented_text_block(
-        &mut self,
-        spans: Vec<TextSpan>,
-        font_size: f32,
-        line_height: f32,
-        padding_x: u32,
-    ) -> RgbaImage {
-        self.text.render_text_block(
-            &normalize_spans(spans),
-            &TextBlockOptions {
-                width: self.page_width(),
-                padding_x,
-                padding_y: self.px(4),
-                font_size,
-                line_height,
-                background: self.page_bg(),
-                default_color: self.theme.text,
-                link_color: self.theme.link,
-                code_color: self.theme.code_text,
-                code_background: self.theme.code_bg,
-                heading: false,
-                code_scale: self.code_scale(),
-            },
-        )
+    /// List items are drawn tighter and slightly smaller than paragraphs.
+    fn list_text_options(&self) -> TextBlockOptions {
+        TextBlockOptions {
+            width: self.page_width(),
+            padding_x: self.px(24),
+            padding_y: self.px(4),
+            font_size: self.font_px(16.0),
+            line_height: self.line_px(22.0),
+            background: self.page_bg(),
+            default_color: self.text_color(),
+            link_color: self.theme.link,
+            code_color: self.theme.code_text,
+            code_background: self.theme.code_bg,
+            heading: false,
+            code_scale: self.code_scale(),
+        }
     }
 
     fn code_block(&mut self, literal: &str) -> RgbaImage {
@@ -498,37 +592,6 @@ impl MarkdownRenderer {
             self.theme.border,
         );
         canvas.into_image()
-    }
-
-    fn blockquote_block<'a>(&mut self, node: &'a AstNode<'a>) -> RgbaImage {
-        let spans = collect_rich_text(node);
-        let mut block = self.text.render_text_block(
-            &normalize_spans(spans),
-            &TextBlockOptions {
-                width: self.page_width().saturating_sub(self.px(24)),
-                padding_x: self.px(18),
-                padding_y: self.px(12),
-                font_size: self.font_px(16.0),
-                line_height: self.line_px(24.0),
-                background: self.quote_bg(),
-                default_color: self.theme.muted_text,
-                link_color: self.theme.link,
-                code_color: self.theme.code_text,
-                code_background: self.theme.code_bg,
-                heading: false,
-                code_scale: self.code_scale(),
-            },
-        );
-        let mut canvas = Canvas::new(
-            self.page_width(),
-            block.height() + self.px(8),
-            self.page_bg(),
-        );
-        let (margin, top) = (self.px(24) as i32, self.px(4) as i32);
-        canvas.fill_rect(margin, top, self.px(4).max(1), block.height(), self.theme.blockquote_bar);
-        canvas.overlay(margin + self.px(6) as i32, top, &block);
-        block = canvas.into_image();
-        block
     }
 
     fn table_block<'a>(
@@ -1325,6 +1388,65 @@ mod tests {
     fn a_document_that_is_only_code_is_one_code_block() {
         let blocks = render_markdown_document("```\nx\n```\n", None, &opts()).unwrap();
         assert!(matches!(&blocks[..], [Block::Code(_)]), "{blocks:?}");
+    }
+
+    fn first_ink_x(image: &RgbaImage) -> u32 {
+        (0..image.width())
+            .find(|&x| (0..image.height()).any(|y| image.get_pixel(x, y)[3] > 0))
+            .unwrap_or(u32::MAX)
+    }
+
+    fn transparent_opts() -> MarkdownRenderOptions {
+        MarkdownRenderOptions {
+            layout: layout(60),
+            transparent: true,
+            ..opts()
+        }
+    }
+
+    fn only_code(blocks: &[Block]) -> &CodeBlock {
+        let codes: Vec<&CodeBlock> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Code(code) => Some(code),
+                Block::Painted(_) => None,
+            })
+            .collect();
+        assert_eq!(codes.len(), 1, "{blocks:?}");
+        codes[0]
+    }
+
+    #[test]
+    fn a_nested_list_item_is_its_own_block_and_indented_further() {
+        let blocks = render_markdown_document("- two\n  - nested\n", None, &transparent_opts()).unwrap();
+        let images = painted(&blocks);
+        assert_eq!(images.len(), 2, "{blocks:?}");
+        assert!(first_ink_x(images[1]) > first_ink_x(images[0]));
+    }
+
+    #[test]
+    fn a_code_block_in_a_list_item_is_indented_code() {
+        let doc = "1. Install:\n\n   ```sh\n   cargo install x\n   ```\n";
+        let blocks = render_markdown_document(doc, None, &transparent_opts()).unwrap();
+        let code = only_code(&blocks);
+        assert!(code.text.contains("cargo install x"));
+        assert!(code.indent_cols > 0, "{code:?}");
+        assert_eq!(code.quote_depth, 0);
+    }
+
+    #[test]
+    fn a_code_block_in_a_quote_carries_the_quote_depth() {
+        let doc = "> text\n>\n> ```\n> x\n> ```\n";
+        let blocks = render_markdown_document(doc, None, &transparent_opts()).unwrap();
+        assert_eq!(only_code(&blocks).quote_depth, 1);
+        assert!(matches!(blocks[0], Block::Painted(_)), "{blocks:?}");
+    }
+
+    #[test]
+    fn a_list_item_that_starts_with_code_still_shows_its_marker() {
+        let doc = "- ```\n  x\n  ```\n";
+        let blocks = render_markdown_document(doc, None, &transparent_opts()).unwrap();
+        assert!(matches!(&blocks[..], [Block::Painted(_), Block::Code(_)]), "{blocks:?}");
     }
 
     #[test]
