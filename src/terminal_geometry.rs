@@ -4,7 +4,12 @@ use crate::render::image_renderer::ThemeMode;
 
 const DEFAULT_CELL_WIDTH_PX: u32 = 10;
 const DEFAULT_CELL_HEIGHT_PX: u32 = 20;
-const CSI_CELL_SIZE_TIMEOUT: Duration = Duration::from_millis(50);
+/// Upper bound on waiting for a terminal reply. The wait normally ends much
+/// sooner, when the reply to the device-attributes query arrives.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Every terminal answers this, in order, so its reply marks the end of all
+/// replies to the queries sent before it.
+const DEVICE_ATTRIBUTES_QUERY: &[u8] = b"\x1b[c";
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalGeometry {
@@ -154,7 +159,21 @@ pub(crate) fn palette_for((r, g, b): (u8, u8, u8)) -> ThemeMode {
 /// `parse` recognises a reply or the timeout passes.
 #[cfg(unix)]
 fn query_tty<T>(request: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
-    use std::fs::OpenOptions;
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    query_on(&mut tty, request, parse, QUERY_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn query_on<T>(
+    tty: &mut std::fs::File,
+    request: &[u8],
+    parse: fn(&[u8]) -> Option<T>,
+    timeout: Duration,
+) -> Option<T> {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::time::Instant;
@@ -170,11 +189,6 @@ fn query_tty<T>(request: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
         }
     }
 
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok()?;
     let fd = tty.as_raw_fd();
 
     let mut original = std::mem::MaybeUninit::<libc::termios>::zeroed();
@@ -183,11 +197,14 @@ fn query_tty<T>(request: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
     }
     let original = unsafe { original.assume_init() };
 
+    // Reads time out after 0.1 s instead of waiting in poll(): macOS poll() does
+    // not support /dev/tty and returns at once, which ended the wait before the
+    // reply arrived and let the reply reach the shell as typed input.
     let mut raw = original;
     raw.c_iflag = 0;
     raw.c_lflag &= !(libc::ICANON | libc::ECHO);
     raw.c_cc[libc::VMIN] = 0;
-    raw.c_cc[libc::VTIME] = 0;
+    raw.c_cc[libc::VTIME] = 1;
 
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
         return None;
@@ -195,39 +212,34 @@ fn query_tty<T>(request: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
     let _restore = TermiosRestore { fd, original };
 
     tty.write_all(request).ok()?;
+    tty.write_all(DEVICE_ATTRIBUTES_QUERY).ok()?;
     tty.flush().ok()?;
 
-    let deadline = Instant::now() + CSI_CELL_SIZE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut response = Vec::with_capacity(128);
     let mut buf = [0_u8; 128];
-
-    while Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-        if ready <= 0 {
-            break;
-        }
-
+    while Instant::now() < deadline && !has_device_attributes_reply(&response) {
         match tty.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                response.extend_from_slice(&buf[..n]);
-                if let Some(value) = parse(&response) {
-                    return Some(value);
-                }
-            }
+            Ok(n) => response.extend_from_slice(&buf[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
 
     parse(&response)
+}
+
+/// A primary device attributes reply: `ESC [ ?` then digits and `;`, then `c`.
+fn has_device_attributes_reply(data: &[u8]) -> bool {
+    data.windows(3)
+        .enumerate()
+        .filter(|(_, window)| *window == b"\x1b[?")
+        .any(|(start, _)| {
+            data[start + 3..]
+                .iter()
+                .find(|byte| !(byte.is_ascii_digit() || **byte == b';'))
+                == Some(&b'c')
+        })
 }
 
 fn parse_osc11_response(data: &[u8]) -> Option<(u8, u8, u8)> {
@@ -270,6 +282,85 @@ fn parse_csi_16t_response(data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pseudo-terminal whose other end answers like a terminal does: it reads
+    /// the whole request, then replies to each query in order.
+    #[cfg(unix)]
+    fn answering_pty(reply: &'static [u8], expect: &'static [u8]) -> (std::fs::File, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        let rc = unsafe {
+            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let terminal = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 64];
+            while !seen.windows(expect.len()).any(|w| w == expect) {
+                let n = master.read(&mut buf).unwrap();
+                assert!(n > 0, "pty closed before the request arrived");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            master.write_all(reply).unwrap();
+            // Keep the terminal end open until the reader is done with it.
+            let _ = master.read(&mut buf);
+        });
+        (slave, terminal)
+    }
+
+    #[cfg(unix)]
+    fn pending_input_bytes(file: &std::fs::File) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        let mut pending: libc::c_int = 0;
+        unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut pending) };
+        pending
+    }
+
+    #[test]
+    fn recognises_a_device_attributes_reply() {
+        assert!(has_device_attributes_reply(b"\x1b]11;rgb:1/2/3\x07\x1b[?62;22c"));
+        assert!(has_device_attributes_reply(b"\x1b[?6c"));
+        assert!(!has_device_attributes_reply(b"\x1b[?62;22"));
+        assert!(!has_device_attributes_reply(b"\x1b]11;rgb:1/2/3\x07"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_without_background_queries_answers_only_attributes_and_nothing_leaks() {
+        let (mut tty, terminal) = answering_pty(b"\x1b[?62;22c", b"\x1b[c");
+        let rgb = query_on(
+            &mut tty,
+            b"\x1b]11;?\x1b\\",
+            parse_osc11_response,
+            Duration::from_secs(2),
+        );
+        assert_eq!(rgb, None);
+        assert_eq!(pending_input_bytes(&tty), 0, "reply bytes left for the shell");
+        drop(tty);
+        terminal.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_background_reply_is_read_in_full_and_none_is_left_for_the_shell() {
+        let (mut tty, terminal) = answering_pty(
+            b"\x1b]11;rgb:1212/1212/1212\x1b\\\x1b[?62;22c",
+            b"\x1b]11;?\x1b\\",
+        );
+        let rgb = query_on(
+            &mut tty,
+            b"\x1b]11;?\x1b\\",
+            parse_osc11_response,
+            Duration::from_secs(2),
+        );
+        assert_eq!(rgb, Some((0x12, 0x12, 0x12)));
+        assert_eq!(pending_input_bytes(&tty), 0, "reply bytes left for the shell");
+        drop(tty);
+        terminal.join().unwrap();
+    }
 
     #[test]
     fn parses_a_background_colour_reply_ended_by_bel_or_st() {
