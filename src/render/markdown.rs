@@ -26,6 +26,8 @@ pub struct MarkdownRenderOptions {
     pub strip_height_px: u32,
     pub theme: ThemeMode,
     pub zoom: f32,
+    /// Terminal output leaves the page clear so the terminal's own background shows through.
+    pub transparent: bool,
 }
 
 impl MarkdownRenderOptions {
@@ -35,6 +37,7 @@ impl MarkdownRenderOptions {
             strip_height_px: 1800,
             theme,
             zoom: 2.0,
+            transparent: false,
         }
     }
 
@@ -93,12 +96,12 @@ fn render_markdown_blocks(
         renderer.render_block(child, &mut blocks)?;
     }
     if blocks.is_empty() {
-        blocks.push(spacer(options.width_px, 1, renderer.theme.background));
+        blocks.push(spacer(options.width_px, 1, renderer.page_bg()));
     }
     Ok((
         blocks,
         options.width_px,
-        renderer.theme.background,
+        renderer.page_bg(),
         options.strip_height_px.max(200),
     ))
 }
@@ -127,6 +130,24 @@ impl MarkdownRenderer {
             theme,
             base_dir,
             text: TextRenderer::new(),
+        }
+    }
+
+    fn page_bg(&self) -> image::Rgba<u8> {
+        if self.options.transparent {
+            rgba(0, 0, 0, 0)
+        } else {
+            self.theme.background
+        }
+    }
+
+    /// A transparent quote is split around code rows that have no background,
+    /// so a filled quote box would show the split.
+    fn quote_bg(&self) -> image::Rgba<u8> {
+        if self.options.transparent {
+            self.page_bg()
+        } else {
+            self.theme.blockquote_bg
         }
     }
 
@@ -298,7 +319,7 @@ impl MarkdownRenderer {
                 padding_y,
                 font_size,
                 line_height,
-                background: self.theme.background,
+                background: self.page_bg(),
                 default_color: self.theme.text,
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
@@ -322,7 +343,7 @@ impl MarkdownRenderer {
                 padding_y: 4,
                 font_size,
                 line_height,
-                background: self.theme.background,
+                background: self.page_bg(),
                 default_color: self.theme.text,
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
@@ -351,7 +372,7 @@ impl MarkdownRenderer {
     }
 
     fn rule_block(&self) -> RgbaImage {
-        let mut canvas = Canvas::new(self.options.width_px, 24, self.theme.background);
+        let mut canvas = Canvas::new(self.options.width_px, 24, self.page_bg());
         canvas.fill_rect(24, 11, self.content_width(), 2, self.theme.border);
         canvas.into_image()
     }
@@ -366,7 +387,7 @@ impl MarkdownRenderer {
                 padding_y: 12,
                 font_size: markdown_font_size(16.0),
                 line_height: markdown_line_height(24.0),
-                background: self.theme.blockquote_bg,
+                background: self.quote_bg(),
                 default_color: self.theme.muted_text,
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
@@ -376,7 +397,7 @@ impl MarkdownRenderer {
         let mut canvas = Canvas::new(
             self.options.width_px,
             block.height() + 8,
-            self.theme.background,
+            self.page_bg(),
         );
         canvas.fill_rect(24, 4, 4, block.height(), self.theme.blockquote_bar);
         canvas.overlay(30, 4, &block);
@@ -391,7 +412,7 @@ impl MarkdownRenderer {
     ) -> Result<RgbaImage> {
         let rows = table_rows(node);
         if rows.is_empty() {
-            return Ok(spacer(self.options.width_px, 1, self.theme.background));
+            return Ok(spacer(self.options.width_px, 1, self.page_bg()));
         }
 
         let column_count = rows
@@ -401,7 +422,7 @@ impl MarkdownRenderer {
             .unwrap_or(0)
             .max(alignments.len());
         if column_count == 0 {
-            return Ok(spacer(self.options.width_px, 1, self.theme.background));
+            return Ok(spacer(self.options.width_px, 1, self.page_bg()));
         }
 
         let available = self.content_width().saturating_sub(column_count as u32 + 1);
@@ -429,7 +450,7 @@ impl MarkdownRenderer {
                         background: if rendered_rows.is_empty() {
                             self.theme.table_header_bg
                         } else {
-                            self.theme.background
+                            self.page_bg()
                         },
                         default_color: self.theme.text,
                         link_color: self.theme.link,
@@ -449,10 +470,10 @@ impl MarkdownRenderer {
         let mut canvas = Canvas::new(
             self.options.width_px,
             table_height + 16,
-            self.theme.background,
+            self.page_bg(),
         );
         let mut y = 8i32;
-        canvas.fill_rect(left, y, table_width, table_height, self.theme.background);
+        canvas.fill_rect(left, y, table_width, table_height, self.page_bg());
         canvas.stroke_rect(left, y, table_width, table_height, self.theme.border);
         y += 1;
         for (row_idx, (cells, row_height)) in rendered_rows.iter().enumerate() {
@@ -461,7 +482,7 @@ impl MarkdownRenderer {
                 let cell_bg = if row_idx == 0 {
                     self.theme.table_header_bg
                 } else {
-                    self.theme.background
+                    self.page_bg()
                 };
                 canvas.fill_rect(x, y, widths[col_idx], *row_height, cell_bg);
                 canvas.overlay(x, y, cell);
@@ -495,7 +516,7 @@ impl MarkdownRenderer {
         let mut canvas = Canvas::new(
             self.options.width_px,
             image.height().saturating_add(18),
-            self.theme.background,
+            self.page_bg(),
         );
         let x = 24 + (self.content_width().saturating_sub(image.width()) / 2) as i32;
         canvas.overlay(x, 9, &image);
@@ -1134,7 +1155,20 @@ mod tests {
             strip_height_px: 500,
             theme: ThemeMode::Dark,
             zoom: 2.0,
+            transparent: false,
         }
+    }
+
+    #[test]
+    fn transparent_page_has_a_clear_background_behind_visible_text() {
+        let options = MarkdownRenderOptions {
+            transparent: true,
+            ..opts()
+        };
+        let strips = render_markdown_document("Hello", None, &options).unwrap();
+        let image = strips[0].to_rgba().unwrap();
+        assert_eq!(image.get_pixel(0, 0)[3], 0);
+        assert!(image.pixels().any(|pixel| pixel[3] > 0));
     }
 
     #[test]

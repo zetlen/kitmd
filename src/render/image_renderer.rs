@@ -455,20 +455,26 @@ pub fn resize_to_exact_width(image: &RgbaImage, width: u32) -> RgbaImage {
 }
 
 fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, src: Rgba<u8>) {
-    let alpha = src[3] as f32 / 255.0;
-    if alpha <= 0.0 {
+    let src_a = src[3] as f32 / 255.0;
+    if src_a <= 0.0 {
         return;
     }
-    if alpha >= 1.0 {
+    if src_a >= 1.0 {
         image.put_pixel(x, y, src);
         return;
     }
-    let mut dst = *image.get_pixel(x, y);
+    // Source-over that keeps destination alpha, so glyphs drawn on a clear
+    // page stay translucent instead of turning the page opaque.
+    let dst = *image.get_pixel(x, y);
+    let dst_a = dst[3] as f32 / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    let mut out = dst;
     for idx in 0..3 {
-        dst[idx] = ((src[idx] as f32 * alpha) + (dst[idx] as f32 * (1.0 - alpha))).round() as u8;
+        out[idx] = ((src[idx] as f32 * src_a + dst[idx] as f32 * dst_a * (1.0 - src_a)) / out_a)
+            .round() as u8;
     }
-    dst[3] = 255;
-    image.put_pixel(x, y, dst);
+    out[3] = (out_a * 255.0).round() as u8;
+    image.put_pixel(x, y, out);
 }
 
 fn to_cosmic(color: Rgba<u8>) -> CosmicColor {
@@ -478,6 +484,28 @@ fn to_cosmic(color: Rgba<u8>) -> CosmicColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blended(dst: Rgba<u8>, src: Rgba<u8>) -> Rgba<u8> {
+        let mut image = RgbaImage::from_pixel(1, 1, dst);
+        blend_pixel(&mut image, 0, 0, src);
+        *image.get_pixel(0, 0)
+    }
+
+    #[test]
+    fn half_white_on_transparent_keeps_its_colour_and_alpha() {
+        assert_eq!(
+            blended(rgba(0, 0, 0, 0), rgba(255, 255, 255, 128)),
+            rgba(255, 255, 255, 128)
+        );
+    }
+
+    #[test]
+    fn half_white_on_opaque_black_is_opaque_grey() {
+        assert_eq!(
+            blended(rgba(0, 0, 0, 255), rgba(255, 255, 255, 128)),
+            rgba(128, 128, 128, 255)
+        );
+    }
 
     #[test]
     fn rendered_image_round_trips_png() {
