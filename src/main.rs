@@ -387,7 +387,12 @@ fn render_content(
                     }
                 }
                 FileType::Mermaid => {
-                    let image = render_mermaid_png(content, &MermaidRenderOptions { theme, zoom })?;
+                    let options = MermaidRenderOptions {
+                        theme,
+                        zoom,
+                        transparent: true,
+                    };
+                    let image = render_mermaid_png(content, &options)?;
                     print_image(&mut stdout, image)?;
                 }
             }
@@ -404,7 +409,12 @@ fn render_content(
                 write_png_file(path, &rendered.png)?;
             }
             FileType::Mermaid => {
-                let image = render_mermaid_png(content, &MermaidRenderOptions { theme, zoom })?;
+                let options = MermaidRenderOptions {
+                    theme,
+                    zoom,
+                    transparent: false,
+                };
+                let image = render_mermaid_png(content, &options)?;
                 write_png_file(path, &image.png)?;
             }
         },

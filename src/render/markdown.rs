@@ -491,6 +491,7 @@ impl MarkdownRenderer {
             &MermaidRenderOptions {
                 theme: self.options.theme,
                 zoom: self.options.zoom,
+                transparent: self.options.transparent,
             },
         ) {
             Ok(image) => self.framed_image_block(resize_to_width(&image, self.content_width())),

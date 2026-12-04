@@ -20,6 +20,8 @@ use crate::{
 pub struct MermaidRenderOptions {
     pub theme: ThemeMode,
     pub zoom: f32,
+    /// Terminal output leaves the diagram's background clear, like painted text.
+    pub transparent: bool,
 }
 
 static SVG_FONTDB: Lazy<Arc<Database>> = Lazy::new(|| {
@@ -34,6 +36,7 @@ impl Default for MermaidRenderOptions {
         Self {
             theme: ThemeMode::Dark,
             zoom: 2.0,
+            transparent: false,
         }
     }
 }
@@ -44,14 +47,21 @@ pub fn render_mermaid_png(source: &str, options: &MermaidRenderOptions) -> Resul
 }
 
 pub fn render_mermaid_image(source: &str, options: &MermaidRenderOptions) -> Result<RgbaImage> {
-    let svg = render_mermaid_svg(source)?;
-    let theme = RenderTheme::for_mode(options.theme);
-    rasterize_svg_with_zoom(&svg, theme.background, options.zoom)
+    let mut render_options = mermaid_engine::RenderOptions::default();
+    let background = if options.transparent {
+        // The engine paints this behind the whole diagram.
+        render_options.theme.background = "none".to_string();
+        rgba(0, 0, 0, 0)
+    } else {
+        RenderTheme::for_mode(options.theme).background
+    };
+    let svg = render_mermaid_svg_with(source, render_options)?;
+    rasterize_svg_with_zoom(&svg, background, options.zoom)
 }
 
-pub fn render_mermaid_svg(source: &str) -> Result<String> {
+fn render_mermaid_svg_with(source: &str, options: mermaid_engine::RenderOptions) -> Result<String> {
     let preprocessed = preprocess_mermaid(source);
-    std::panic::catch_unwind(|| mermaid_engine::render(&preprocessed))
+    std::panic::catch_unwind(|| mermaid_engine::render_with_options(&preprocessed, options))
         .map_err(|_| anyhow!("Mermaid renderer panicked"))?
         .map_err(|e| anyhow!("Mermaid render error: {e}"))
 }
@@ -176,8 +186,23 @@ mod tests {
 "#;
 
     #[test]
+    fn a_diagram_for_the_terminal_has_a_clear_background() {
+        let image = render_mermaid_image(
+            "graph LR\n  A --> B\n",
+            &MermaidRenderOptions {
+                theme: ThemeMode::Dark,
+                zoom: 1.0,
+                transparent: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(image.get_pixel(0, 0)[3], 0);
+        assert!(image.pixels().any(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
     fn renders_flowchart_to_svg() {
-        let svg = render_mermaid_svg("flowchart LR\nA-->B").unwrap();
+        let svg = render_mermaid_svg_with("flowchart LR\nA-->B", mermaid_engine::RenderOptions::default()).unwrap();
         assert!(svg.contains("<svg"));
     }
 
@@ -246,8 +271,9 @@ mod tests {
 
     #[test]
     fn renders_class_stereotype_members_to_svg() {
-        let svg = render_mermaid_svg(
+        let svg = render_mermaid_svg_with(
             "classDiagram\nclass Backend {\n    <<trait>>\n    -markdown: String\n    +run()\n}\n",
+            mermaid_engine::RenderOptions::default(),
         )
         .unwrap();
         assert!(svg.contains("<svg"));
@@ -336,7 +362,7 @@ mod tests {
 
     #[test]
     fn readme_how_it_works_flowchart_renders_nonempty_png_and_curved_svg() {
-        let svg = render_mermaid_svg(README_HOW_IT_WORKS).unwrap();
+        let svg = render_mermaid_svg_with(README_HOW_IT_WORKS, mermaid_engine::RenderOptions::default()).unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains(" C "));
 
@@ -345,6 +371,7 @@ mod tests {
             &MermaidRenderOptions {
                 theme: ThemeMode::Dark,
                 zoom: 1.0,
+                transparent: false,
             },
         )
         .unwrap();
@@ -361,6 +388,7 @@ mod tests {
             &MermaidRenderOptions {
                 theme: ThemeMode::Dark,
                 zoom: 1.0,
+                transparent: false,
             },
         )
         .unwrap();
@@ -369,6 +397,7 @@ mod tests {
             &MermaidRenderOptions {
                 theme: ThemeMode::Dark,
                 zoom: 2.0,
+                transparent: false,
             },
         )
         .unwrap();
