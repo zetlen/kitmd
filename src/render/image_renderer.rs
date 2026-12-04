@@ -7,7 +7,7 @@ use cosmic_text::{
 };
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
-use crate::render::fonts;
+use crate::render::fonts::{self, FontSet};
 
 pub const META_STRIKE: usize = 1;
 pub const META_CODE: usize = 1 << 1;
@@ -154,16 +154,21 @@ pub struct TextBlockOptions {
     pub link_color: Rgba<u8>,
     pub code_color: Rgba<u8>,
     pub code_background: Rgba<u8>,
+    /// Draw non-code text in the heading family instead of the prose family.
+    pub heading: bool,
 }
 
 pub struct TextRenderer {
+    fonts: FontSet,
     font_system: FontSystem,
     swash_cache: SwashCache,
 }
 
 impl TextRenderer {
-    pub fn new() -> Self {
+    pub fn new(fonts: FontSet) -> Self {
         Self {
+            fonts,
+            // cosmic-text loads the installed system fonts alongside these.
             font_system: FontSystem::new_with_fonts(fonts::bundled_font_sources()),
             swash_cache: SwashCache::new(),
         }
@@ -178,11 +183,12 @@ impl TextRenderer {
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(Some(content_width as f32), None);
 
-        let default_attrs = self.attrs_for_style(&TextStyle::default(), opts);
+        let font_set = self.fonts.clone();
+        let default_attrs = attrs_for_style(&font_set, &TextStyle::default(), opts);
         let pieces: Vec<(&str, Attrs<'_>)> = spans
             .iter()
             .filter(|span| !span.text.is_empty())
-            .map(|span| (span.text.as_str(), self.attrs_for_style(&span.style, opts)))
+            .map(|span| (span.text.as_str(), attrs_for_style(&font_set, &span.style, opts)))
             .collect();
 
         if pieces.is_empty() {
@@ -212,45 +218,6 @@ impl TextRenderer {
         self.draw_buffer(&mut image, &mut buffer, opts);
         self.draw_strikethroughs(&mut image, &buffer, opts);
         image
-    }
-
-    fn attrs_for_style<'a>(&self, style: &TextStyle, opts: &TextBlockOptions) -> Attrs<'a> {
-        let color = if style.code {
-            opts.code_color
-        } else if style.link {
-            opts.link_color
-        } else {
-            opts.default_color
-        };
-        let size = (opts.font_size * style.scale.max(0.25)).max(4.0);
-        let line_height = (opts.line_height * style.scale.max(0.25)).max(size);
-        let mut attrs = Attrs::new()
-            .color(to_cosmic(color))
-            .family(if style.code {
-                Family::Name(fonts::CODE_FONT_FAMILY)
-            } else {
-                Family::Name(fonts::PROSE_FONT_FAMILY)
-            })
-            .weight(if style.bold {
-                Weight::BOLD
-            } else {
-                Weight::NORMAL
-            })
-            .style(if style.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            })
-            .metrics(Metrics::new(size, line_height));
-        let mut metadata = 0;
-        if style.strike {
-            metadata |= META_STRIKE;
-        }
-        if style.code {
-            metadata |= META_CODE;
-        }
-        attrs = attrs.metadata(metadata);
-        attrs
     }
 
     fn draw_metadata_backgrounds(
@@ -345,9 +312,50 @@ impl TextRenderer {
     }
 }
 
+fn attrs_for_style<'a>(font_set: &'a FontSet, style: &TextStyle, opts: &TextBlockOptions) -> Attrs<'a> {
+    let color = if style.code {
+        opts.code_color
+    } else if style.link {
+        opts.link_color
+    } else {
+        opts.default_color
+    };
+    let size = (opts.font_size * style.scale.max(0.25)).max(4.0);
+    let line_height = (opts.line_height * style.scale.max(0.25)).max(size);
+    let mut attrs = Attrs::new()
+        .color(to_cosmic(color))
+        .family(Family::Name(if style.code {
+            &font_set.mono
+        } else if opts.heading {
+            &font_set.heading
+        } else {
+            &font_set.prose
+        }))
+        .weight(if style.bold {
+            Weight::BOLD
+        } else {
+            Weight::NORMAL
+        })
+        .style(if style.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        })
+        .metrics(Metrics::new(size, line_height));
+    let mut metadata = 0;
+    if style.strike {
+        metadata |= META_STRIKE;
+    }
+    if style.code {
+        metadata |= META_CODE;
+    }
+    attrs = attrs.metadata(metadata);
+    attrs
+}
+
 impl Default for TextRenderer {
     fn default() -> Self {
-        Self::new()
+        Self::new(FontSet::bundled())
     }
 }
 
@@ -519,7 +527,7 @@ mod tests {
 
     #[test]
     fn text_renderer_outputs_non_empty_pixels() {
-        let mut renderer = TextRenderer::new();
+        let mut renderer = TextRenderer::default();
         let theme = RenderTheme::for_mode(ThemeMode::Dark);
         let image = renderer.render_text_block(
             &[TextSpan::plain("hello")],
@@ -534,6 +542,7 @@ mod tests {
                 link_color: theme.link,
                 code_color: theme.code_text,
                 code_background: theme.code_bg,
+                heading: false,
             },
         );
         assert!(image.pixels().any(|pixel| *pixel != theme.background));

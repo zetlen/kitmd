@@ -10,6 +10,7 @@ use comrak::{
 use image::RgbaImage;
 
 use crate::render::{
+    fonts::FontSet,
     image_renderer::{
         Canvas, RenderTheme, RenderedImage, TextBlockOptions, TextRenderer, TextSpan, TextStyle,
         ThemeMode, resize_to_exact_width, resize_to_width, rgba,
@@ -129,7 +130,7 @@ impl MarkdownRenderer {
             options,
             theme,
             base_dir,
-            text: TextRenderer::new(),
+            text: TextRenderer::new(FontSet::bundled()),
         }
     }
 
@@ -179,7 +180,7 @@ impl MarkdownRenderer {
                     4 => 20.0,
                     _ => 18.0,
                 });
-                blocks.push(self.text_block(spans, font_size, font_size * 1.28, 22, 10));
+                blocks.push(self.text_block(spans, font_size, font_size * 1.28, 22, 10, true));
             }
             NodeValue::Paragraph => {
                 let mut units = Vec::new();
@@ -300,6 +301,7 @@ impl MarkdownRenderer {
             markdown_line_height(25.0),
             24,
             12,
+            false,
         )
     }
 
@@ -310,6 +312,7 @@ impl MarkdownRenderer {
         line_height: f32,
         padding_x: u32,
         padding_y: u32,
+        heading: bool,
     ) -> RgbaImage {
         self.text.render_text_block(
             &normalize_spans(spans),
@@ -324,6 +327,7 @@ impl MarkdownRenderer {
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
+                heading,
             },
         )
     }
@@ -348,6 +352,7 @@ impl MarkdownRenderer {
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
+                heading: false,
             },
         )
     }
@@ -367,6 +372,7 @@ impl MarkdownRenderer {
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
+                heading: false,
             },
         )
     }
@@ -392,6 +398,7 @@ impl MarkdownRenderer {
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
+                heading: false,
             },
         );
         let mut canvas = Canvas::new(
@@ -456,6 +463,7 @@ impl MarkdownRenderer {
                         link_color: self.theme.link,
                         code_color: self.theme.code_text,
                         code_background: self.theme.code_bg,
+                heading: false,
                     },
                 );
                 row_height = row_height.max(cell.height());
@@ -557,6 +565,7 @@ impl MarkdownRenderer {
                 link_color: self.theme.link,
                 code_color: self.theme.error_text,
                 code_background: rgba(0, 0, 0, 20),
+                heading: false,
             },
         )
     }

@@ -1,5 +1,6 @@
 mod mermaid_engine;
 mod render;
+mod config;
 mod terminal_geometry;
 
 use std::{

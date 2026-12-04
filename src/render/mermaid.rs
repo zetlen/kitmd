@@ -128,7 +128,7 @@ pub fn render_error_block(
             ..TextStyle::default()
         },
     });
-    TextRenderer::new().render_text_block(
+    TextRenderer::default().render_text_block(
         &text,
         &TextBlockOptions {
             width,
@@ -141,6 +141,7 @@ pub fn render_error_block(
             link_color: colors.link,
             code_color: colors.error_text,
             code_background: rgba(0, 0, 0, 20),
+            heading: false,
         },
     )
 }
