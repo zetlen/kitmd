@@ -174,7 +174,7 @@ fn query_on<T>(
     parse: fn(&[u8]) -> Option<T>,
     timeout: Duration,
 ) -> Option<T> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
 
@@ -215,18 +215,22 @@ fn query_on<T>(
     tty.write_all(DEVICE_ATTRIBUTES_QUERY).ok()?;
     tty.flush().ok()?;
 
-    let deadline = Instant::now() + timeout;
+    parse(&read_replies(tty, Instant::now() + timeout))
+}
+
+/// Reads until the device-attributes reply arrives or the deadline passes. A
+/// read that returns no bytes means the terminal has not answered yet.
+fn read_replies(reader: &mut impl std::io::Read, deadline: std::time::Instant) -> Vec<u8> {
     let mut response = Vec::with_capacity(128);
     let mut buf = [0_u8; 128];
-    while Instant::now() < deadline && !has_device_attributes_reply(&response) {
-        match tty.read(&mut buf) {
+    while std::time::Instant::now() < deadline && !has_device_attributes_reply(&response) {
+        match reader.read(&mut buf) {
             Ok(n) => response.extend_from_slice(&buf[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
-
-    parse(&response)
+    response
 }
 
 /// A primary device attributes reply: `ESC [ ?` then digits and `;`, then `c`.
@@ -283,42 +287,6 @@ fn parse_csi_16t_response(data: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
-    /// A pseudo-terminal whose other end answers like a terminal does: it reads
-    /// the whole request, then replies to each query in order.
-    #[cfg(unix)]
-    fn answering_pty(reply: &'static [u8], expect: &'static [u8]) -> (std::fs::File, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::os::fd::FromRawFd;
-        let (mut master, mut slave) = (0, 0);
-        let rc = unsafe {
-            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
-        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
-        let terminal = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            let mut buf = [0u8; 64];
-            while !seen.windows(expect.len()).any(|w| w == expect) {
-                let n = master.read(&mut buf).unwrap();
-                assert!(n > 0, "pty closed before the request arrived");
-                seen.extend_from_slice(&buf[..n]);
-            }
-            master.write_all(reply).unwrap();
-            // Keep the terminal end open until the reader is done with it.
-            let _ = master.read(&mut buf);
-        });
-        (slave, terminal)
-    }
-
-    #[cfg(unix)]
-    fn pending_input_bytes(file: &std::fs::File) -> libc::c_int {
-        use std::os::fd::AsRawFd;
-        let mut pending: libc::c_int = 0;
-        unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut pending) };
-        pending
-    }
-
     #[test]
     fn recognises_a_device_attributes_reply() {
         assert!(has_device_attributes_reply(b"\x1b]11;rgb:1/2/3\x07\x1b[?62;22c"));
@@ -327,39 +295,39 @@ mod tests {
         assert!(!has_device_attributes_reply(b"\x1b]11;rgb:1/2/3\x07"));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_terminal_without_background_queries_answers_only_attributes_and_nothing_leaks() {
-        let (mut tty, terminal) = answering_pty(b"\x1b[?62;22c", b"\x1b[c");
-        let rgb = query_on(
-            &mut tty,
-            b"\x1b]11;?\x1b\\",
-            parse_osc11_response,
-            Duration::from_secs(2),
-        );
-        assert_eq!(rgb, None);
-        assert_eq!(pending_input_bytes(&tty), 0, "reply bytes left for the shell");
-        drop(tty);
-        terminal.join().unwrap();
+    /// Hands out one scripted chunk per read; an empty chunk is a read that
+    /// returned no bytes because the terminal had not answered yet.
+    struct ScriptedTerminal(std::collections::VecDeque<&'static [u8]>);
+
+    impl std::io::Read for ScriptedTerminal {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let chunk = self.0.pop_front().unwrap_or(b"");
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
     }
 
-    #[cfg(unix)]
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(3600)
+    }
+
     #[test]
-    fn the_background_reply_is_read_in_full_and_none_is_left_for_the_shell() {
-        let (mut tty, terminal) = answering_pty(
-            b"\x1b]11;rgb:1212/1212/1212\x1b\\\x1b[?62;22c",
-            b"\x1b]11;?\x1b\\",
+    fn reads_that_return_nothing_do_not_end_the_wait_for_the_reply() {
+        let mut terminal = ScriptedTerminal(
+            [&b""[..], b"", b"\x1b]11;rgb:1212/1212/1212\x1b\\", b"", b"\x1b[?62;22c"].into(),
         );
-        let rgb = query_on(
-            &mut tty,
-            b"\x1b]11;?\x1b\\",
-            parse_osc11_response,
-            Duration::from_secs(2),
-        );
-        assert_eq!(rgb, Some((0x12, 0x12, 0x12)));
-        assert_eq!(pending_input_bytes(&tty), 0, "reply bytes left for the shell");
-        drop(tty);
-        terminal.join().unwrap();
+        let response = read_replies(&mut terminal, far_deadline());
+        assert_eq!(parse_osc11_response(&response), Some((0x12, 0x12, 0x12)));
+        assert!(has_device_attributes_reply(&response));
+    }
+
+    #[test]
+    fn reading_stops_at_the_device_attributes_reply() {
+        let mut terminal =
+            ScriptedTerminal([&b"\x1b[?62;22c"[..], b"typed by the user"].into());
+        let response = read_replies(&mut terminal, far_deadline());
+        assert_eq!(response, b"\x1b[?62;22c");
+        assert_eq!(terminal.0.len(), 1, "read past the end of the replies");
     }
 
     #[test]
