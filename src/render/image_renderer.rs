@@ -7,15 +7,13 @@ use cosmic_text::{
 };
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
-use crate::render::fonts;
+use crate::render::fonts::{self, FontSet};
 
 pub const META_STRIKE: usize = 1;
 pub const META_CODE: usize = 1 << 1;
 
 #[derive(Debug, Clone)]
 pub struct RenderedImage {
-    pub width: u32,
-    pub height: u32,
     pub png: Vec<u8>,
 }
 
@@ -25,13 +23,11 @@ impl RenderedImage {
     }
 
     pub fn from_rgba_owned(image: RgbaImage) -> Result<Self> {
-        let width = image.width();
-        let height = image.height();
         let mut png = Vec::new();
         DynamicImage::ImageRgba8(image)
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .context("failed to encode PNG")?;
-        Ok(Self { width, height, png })
+        Ok(Self { png })
     }
 
     #[allow(dead_code)]
@@ -63,7 +59,6 @@ pub struct RenderTheme {
     pub code_bg: Rgba<u8>,
     pub border: Rgba<u8>,
     pub table_header_bg: Rgba<u8>,
-    pub blockquote_bg: Rgba<u8>,
     pub blockquote_bar: Rgba<u8>,
     pub error_bg: Rgba<u8>,
     pub error_text: Rgba<u8>,
@@ -81,7 +76,6 @@ impl RenderTheme {
                 code_bg: rgba(36, 42, 49, 255),
                 border: rgba(83, 94, 108, 255),
                 table_header_bg: rgba(33, 39, 47, 255),
-                blockquote_bg: rgba(26, 31, 37, 255),
                 blockquote_bar: rgba(104, 118, 135, 255),
                 error_bg: rgba(68, 31, 36, 255),
                 error_text: rgba(255, 198, 204, 255),
@@ -95,7 +89,6 @@ impl RenderTheme {
                 code_bg: rgba(238, 240, 242, 255),
                 border: rgba(190, 197, 207, 255),
                 table_header_bg: rgba(238, 241, 245, 255),
-                blockquote_bg: rgba(242, 244, 247, 255),
                 blockquote_bar: rgba(146, 154, 166, 255),
                 error_bg: rgba(255, 231, 235, 255),
                 error_text: rgba(130, 25, 38, 255),
@@ -154,16 +147,23 @@ pub struct TextBlockOptions {
     pub link_color: Rgba<u8>,
     pub code_color: Rgba<u8>,
     pub code_background: Rgba<u8>,
+    /// Draw non-code text in the heading family instead of the prose family.
+    pub heading: bool,
+    /// Inline code size relative to `font_size`.
+    pub code_scale: f32,
 }
 
 pub struct TextRenderer {
+    fonts: FontSet,
     font_system: FontSystem,
     swash_cache: SwashCache,
 }
 
 impl TextRenderer {
-    pub fn new() -> Self {
+    pub fn new(fonts: FontSet) -> Self {
         Self {
+            fonts,
+            // cosmic-text loads the installed system fonts alongside these.
             font_system: FontSystem::new_with_fonts(fonts::bundled_font_sources()),
             swash_cache: SwashCache::new(),
         }
@@ -178,11 +178,12 @@ impl TextRenderer {
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(Some(content_width as f32), None);
 
-        let default_attrs = self.attrs_for_style(&TextStyle::default(), opts);
+        let font_set = self.fonts.clone();
+        let default_attrs = attrs_for_style(&font_set, &TextStyle::default(), opts);
         let pieces: Vec<(&str, Attrs<'_>)> = spans
             .iter()
             .filter(|span| !span.text.is_empty())
-            .map(|span| (span.text.as_str(), self.attrs_for_style(&span.style, opts)))
+            .map(|span| (span.text.as_str(), attrs_for_style(&font_set, &span.style, opts)))
             .collect();
 
         if pieces.is_empty() {
@@ -212,45 +213,6 @@ impl TextRenderer {
         self.draw_buffer(&mut image, &mut buffer, opts);
         self.draw_strikethroughs(&mut image, &buffer, opts);
         image
-    }
-
-    fn attrs_for_style<'a>(&self, style: &TextStyle, opts: &TextBlockOptions) -> Attrs<'a> {
-        let color = if style.code {
-            opts.code_color
-        } else if style.link {
-            opts.link_color
-        } else {
-            opts.default_color
-        };
-        let size = (opts.font_size * style.scale.max(0.25)).max(4.0);
-        let line_height = (opts.line_height * style.scale.max(0.25)).max(size);
-        let mut attrs = Attrs::new()
-            .color(to_cosmic(color))
-            .family(if style.code {
-                Family::Name(fonts::CODE_FONT_FAMILY)
-            } else {
-                Family::Name(fonts::PROSE_FONT_FAMILY)
-            })
-            .weight(if style.bold {
-                Weight::BOLD
-            } else {
-                Weight::NORMAL
-            })
-            .style(if style.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            })
-            .metrics(Metrics::new(size, line_height));
-        let mut metadata = 0;
-        if style.strike {
-            metadata |= META_STRIKE;
-        }
-        if style.code {
-            metadata |= META_CODE;
-        }
-        attrs = attrs.metadata(metadata);
-        attrs
     }
 
     fn draw_metadata_backgrounds(
@@ -345,9 +307,51 @@ impl TextRenderer {
     }
 }
 
+fn attrs_for_style<'a>(font_set: &'a FontSet, style: &TextStyle, opts: &TextBlockOptions) -> Attrs<'a> {
+    let color = if style.code {
+        opts.code_color
+    } else if style.link {
+        opts.link_color
+    } else {
+        opts.default_color
+    };
+    let code_scale = if style.code { opts.code_scale } else { 1.0 };
+    let size = (opts.font_size * style.scale.max(0.25) * code_scale).max(4.0);
+    let line_height = (opts.line_height * style.scale.max(0.25)).max(size);
+    let mut attrs = Attrs::new()
+        .color(to_cosmic(color))
+        .family(Family::Name(if style.code {
+            &font_set.mono
+        } else if opts.heading {
+            &font_set.heading
+        } else {
+            &font_set.prose
+        }))
+        .weight(if style.bold {
+            Weight::BOLD
+        } else {
+            Weight::NORMAL
+        })
+        .style(if style.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        })
+        .metrics(Metrics::new(size, line_height));
+    let mut metadata = 0;
+    if style.strike {
+        metadata |= META_STRIKE;
+    }
+    if style.code {
+        metadata |= META_CODE;
+    }
+    attrs = attrs.metadata(metadata);
+    attrs
+}
+
 impl Default for TextRenderer {
     fn default() -> Self {
-        Self::new()
+        Self::new(FontSet::bundled())
     }
 }
 
@@ -455,20 +459,26 @@ pub fn resize_to_exact_width(image: &RgbaImage, width: u32) -> RgbaImage {
 }
 
 fn blend_pixel(image: &mut RgbaImage, x: u32, y: u32, src: Rgba<u8>) {
-    let alpha = src[3] as f32 / 255.0;
-    if alpha <= 0.0 {
+    let src_a = src[3] as f32 / 255.0;
+    if src_a <= 0.0 {
         return;
     }
-    if alpha >= 1.0 {
+    if src_a >= 1.0 {
         image.put_pixel(x, y, src);
         return;
     }
-    let mut dst = *image.get_pixel(x, y);
+    // Source-over that keeps destination alpha, so glyphs drawn on a clear
+    // page stay translucent instead of turning the page opaque.
+    let dst = *image.get_pixel(x, y);
+    let dst_a = dst[3] as f32 / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    let mut out = dst;
     for idx in 0..3 {
-        dst[idx] = ((src[idx] as f32 * alpha) + (dst[idx] as f32 * (1.0 - alpha))).round() as u8;
+        out[idx] = ((src[idx] as f32 * src_a + dst[idx] as f32 * dst_a * (1.0 - src_a)) / out_a)
+            .round() as u8;
     }
-    dst[3] = 255;
-    image.put_pixel(x, y, dst);
+    out[3] = (out_a * 255.0).round() as u8;
+    image.put_pixel(x, y, out);
 }
 
 fn to_cosmic(color: Rgba<u8>) -> CosmicColor {
@@ -479,19 +489,39 @@ fn to_cosmic(color: Rgba<u8>) -> CosmicColor {
 mod tests {
     use super::*;
 
+    fn blended(dst: Rgba<u8>, src: Rgba<u8>) -> Rgba<u8> {
+        let mut image = RgbaImage::from_pixel(1, 1, dst);
+        blend_pixel(&mut image, 0, 0, src);
+        *image.get_pixel(0, 0)
+    }
+
+    #[test]
+    fn half_white_on_transparent_keeps_its_colour_and_alpha() {
+        assert_eq!(
+            blended(rgba(0, 0, 0, 0), rgba(255, 255, 255, 128)),
+            rgba(255, 255, 255, 128)
+        );
+    }
+
+    #[test]
+    fn half_white_on_opaque_black_is_opaque_grey() {
+        assert_eq!(
+            blended(rgba(0, 0, 0, 255), rgba(255, 255, 255, 128)),
+            rgba(128, 128, 128, 255)
+        );
+    }
+
     #[test]
     fn rendered_image_round_trips_png() {
         let img = RgbaImage::from_pixel(16, 12, rgba(10, 20, 30, 255));
         let rendered = RenderedImage::from_rgba(&img).unwrap();
-        assert_eq!(rendered.width, 16);
-        assert_eq!(rendered.height, 12);
         assert!(!rendered.png.is_empty());
         assert_eq!(rendered.to_rgba().unwrap().dimensions(), (16, 12));
     }
 
     #[test]
     fn text_renderer_outputs_non_empty_pixels() {
-        let mut renderer = TextRenderer::new();
+        let mut renderer = TextRenderer::default();
         let theme = RenderTheme::for_mode(ThemeMode::Dark);
         let image = renderer.render_text_block(
             &[TextSpan::plain("hello")],
@@ -506,6 +536,8 @@ mod tests {
                 link_color: theme.link,
                 code_color: theme.code_text,
                 code_background: theme.code_bg,
+                heading: false,
+                code_scale: 1.0,
             },
         );
         assert!(image.pixels().any(|pixel| *pixel != theme.background));

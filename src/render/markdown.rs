@@ -10,31 +10,40 @@ use comrak::{
 use image::RgbaImage;
 
 use crate::render::{
+    code::CodeBlock,
+    fonts::FontSet,
+    layout::{Layout, pad_to_rows},
     image_renderer::{
-        Canvas, RenderTheme, RenderedImage, TextBlockOptions, TextRenderer, TextSpan, TextStyle,
+        Canvas, RenderTheme, TextBlockOptions, TextRenderer, TextSpan, TextStyle,
         ThemeMode, resize_to_exact_width, resize_to_width, rgba,
     },
     mermaid::{MermaidRenderOptions, rasterize_svg, render_error_block, render_mermaid_image},
 };
 
-const MARKDOWN_FONT_SIZE_BUMP: f32 = 2.0;
-const MARKDOWN_FONT_SCALE: f32 = 1.5;
+/// The pixel constants in this file were tuned for paragraphs drawn at this
+/// size. Each is scaled by `prose_px / DESIGN_PROSE_PX` to keep the proportions.
+const DESIGN_PROSE_PX: f32 = 28.5;
+/// Explicit image widths are read as pixels on a page this wide.
+const DESIGN_PAGE_WIDTH_PX: f32 = 2040.0;
 
 #[derive(Debug, Clone)]
 pub struct MarkdownRenderOptions {
-    pub width_px: u32,
-    pub strip_height_px: u32,
+    pub layout: Layout,
     pub theme: ThemeMode,
     pub zoom: f32,
+    /// Terminal output leaves the page clear so the terminal's own background shows through.
+    pub transparent: bool,
+    pub fonts: FontSet,
 }
 
 impl MarkdownRenderOptions {
-    pub fn new(width_px: u32, theme: ThemeMode) -> Self {
+    pub fn new(layout: Layout, theme: ThemeMode, fonts: FontSet) -> Self {
         Self {
-            width_px: width_px.max(240),
-            strip_height_px: 1800,
+            layout,
             theme,
             zoom: 2.0,
+            transparent: false,
+            fonts,
         }
     }
 
@@ -58,49 +67,98 @@ enum ParagraphUnit {
     },
 }
 
+/// Left margin of painted text, which code printed as terminal text lines up with.
+pub fn page_margin_px(layout: &Layout) -> u32 {
+    (24.0 * layout.prose_px / DESIGN_PROSE_PX).round() as u32
+}
+
+/// One unit of output: a painted image, or code printed as terminal text.
+pub enum Block {
+    Painted(RgbaImage),
+    Code(CodeBlock),
+}
+
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Block::Painted(image) => write!(f, "Painted({}x{})", image.width(), image.height()),
+            Block::Code(code) => f.debug_tuple("Code").field(code).finish(),
+        }
+    }
+}
+
+/// Blocks for the terminal. Every painted block is exactly the page width and
+/// a whole number of cell rows tall, so the terminal shows it without scaling.
 pub fn render_markdown_document(
     input: &str,
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
-) -> Result<Vec<RenderedImage>> {
-    let (blocks, width, background, strip_height) =
-        render_markdown_blocks(input, base_dir, options)?;
-    blocks_to_strips(blocks, width, background, strip_height)
+) -> Result<Vec<Block>> {
+    Ok(parse_blocks(input, base_dir, options, true)?.0)
 }
 
+/// One opaque image for a PNG file. Code blocks are painted, because a file
+/// has no terminal to print them.
 pub fn render_markdown_document_image(
     input: &str,
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
 ) -> Result<RgbaImage> {
-    let (blocks, width, background, _) = render_markdown_blocks(input, base_dir, options)?;
-    Ok(blocks_to_image(blocks, width, background))
+    let options = MarkdownRenderOptions {
+        transparent: false,
+        ..options.clone()
+    };
+    let (blocks, mut renderer) = parse_blocks(input, base_dir, &options, false)?;
+    let mut images: Vec<RgbaImage> = blocks
+        .into_iter()
+        .map(|block| match block {
+            Block::Painted(image) => image,
+            Block::Code(code) => renderer.code_block(&code.text),
+        })
+        .collect();
+    if images.is_empty() {
+        images.push(spacer(renderer.page_width(), 1, renderer.page_bg()));
+    }
+    Ok(blocks_to_image(images, renderer.page_width(), renderer.page_bg()))
 }
 
+#[cfg(test)]
 fn render_markdown_blocks(
     input: &str,
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
-) -> Result<(Vec<RgbaImage>, u32, image::Rgba<u8>, u32)> {
+) -> Result<Vec<Block>> {
+    Ok(parse_blocks(input, base_dir, options, false)?.0)
+}
+
+fn parse_blocks(
+    input: &str,
+    base_dir: Option<&Path>,
+    options: &MarkdownRenderOptions,
+    pad_rows: bool,
+) -> Result<(Vec<Block>, MarkdownRenderer)> {
     let arena = Arena::new();
     let input = preprocess_markdown_image_width_syntax(input);
     let root = parse_document(&arena, &input, &comrak_options());
     let theme = RenderTheme::for_mode(options.theme);
     let mut renderer =
         MarkdownRenderer::new(options.clone(), theme, base_dir.map(Path::to_path_buf));
+    renderer.pad_rows = pad_rows;
     let mut blocks = Vec::new();
     for child in root.children() {
         renderer.render_block(child, &mut blocks)?;
     }
-    if blocks.is_empty() {
-        blocks.push(spacer(options.width_px, 1, renderer.theme.background));
+    Ok((blocks, renderer))
+}
+
+fn pad_rows(image: RgbaImage, cell_height_px: u32, background: image::Rgba<u8>) -> RgbaImage {
+    let height = pad_to_rows(image.height(), cell_height_px);
+    if height == image.height() {
+        return image;
     }
-    Ok((
-        blocks,
-        options.width_px,
-        renderer.theme.background,
-        options.strip_height_px.max(200),
-    ))
+    let mut canvas = Canvas::new(image.width(), height, background);
+    canvas.overlay(0, 0, &image);
+    canvas.into_image()
 }
 
 fn comrak_options() -> Options<'static> {
@@ -113,7 +171,18 @@ fn comrak_options() -> Options<'static> {
     options
 }
 
+/// Where a block sits: inside how many quotes, and how far list items indent it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Placement {
+    indent_px: u32,
+    quote_depth: u8,
+    in_list: bool,
+}
+
 struct MarkdownRenderer {
+    ctx: Placement,
+    /// Terminal output pads every painted block to whole cell rows.
+    pad_rows: bool,
     options: MarkdownRenderOptions,
     theme: RenderTheme,
     base_dir: Option<PathBuf>,
@@ -122,22 +191,139 @@ struct MarkdownRenderer {
 
 impl MarkdownRenderer {
     fn new(options: MarkdownRenderOptions, theme: RenderTheme, base_dir: Option<PathBuf>) -> Self {
+        let fonts = options.fonts.clone();
         Self {
+            ctx: Placement::default(),
+            pad_rows: false,
             options,
             theme,
             base_dir,
-            text: TextRenderer::new(),
+            text: TextRenderer::new(fonts),
+        }
+    }
+
+    fn page_bg(&self) -> image::Rgba<u8> {
+        if self.options.transparent {
+            rgba(0, 0, 0, 0)
+        } else {
+            self.theme.background
+        }
+    }
+
+
+    /// Width available to the current block: the page minus quote bars and list indent.
+    fn page_width(&self) -> u32 {
+        self.options
+            .layout
+            .page_width_px()
+            .saturating_sub(self.inset_px())
+            .max(self.px(240))
+    }
+
+    fn cell_width(&self) -> u32 {
+        self.options.layout.cell_width_px.max(1)
+    }
+
+    /// Two cells per quote level, matching the `▎ ` that code rows print.
+    fn quote_step_px(&self) -> u32 {
+        2 * self.cell_width()
+    }
+
+    /// One list level, rounded to whole cells so code in an item lines up with its text.
+    fn list_indent_px(&self) -> u32 {
+        u32::from(self.options.layout.indent_cols(self.px(46))) * self.cell_width()
+    }
+
+    fn inset_px(&self) -> u32 {
+        u32::from(self.ctx.quote_depth) * self.quote_step_px() + self.ctx.indent_px
+    }
+
+    fn push_painted(&self, blocks: &mut Vec<Block>, image: RgbaImage) {
+        blocks.push(Block::Painted(self.place(image)));
+    }
+
+    /// Pads to whole rows when printing to a terminal, moves the block right by
+    /// the current inset, and draws one bar per enclosing quote.
+    fn place(&self, image: RgbaImage) -> RgbaImage {
+        let image = if self.pad_rows {
+            pad_rows(image, self.options.layout.cell_height_px, self.page_bg())
+        } else {
+            image
+        };
+        let inset = self.inset_px();
+        if inset == 0 {
+            return image;
+        }
+        let mut canvas = Canvas::new(
+            self.options.layout.page_width_px(),
+            image.height(),
+            self.page_bg(),
+        );
+        canvas.overlay(inset as i32, 0, &image);
+        let margin = page_margin_px(&self.options.layout);
+        // ponytail: bars sit left of any list indent, like code rows print them;
+        // a quote inside a list item shows its bar at the page margin.
+        for level in 0..u32::from(self.ctx.quote_depth) {
+            canvas.fill_rect(
+                (margin + level * self.quote_step_px()) as i32,
+                0,
+                self.px(4).max(2),
+                image.height(),
+                self.theme.blockquote_bar,
+            );
+        }
+        canvas.into_image()
+    }
+
+    fn code(&self, language: Option<String>, text: &str) -> Block {
+        Block::Code(CodeBlock {
+            language,
+            text: text.to_string(),
+            indent_cols: self.options.layout.indent_cols(self.ctx.indent_px),
+            quote_depth: self.ctx.quote_depth,
+        })
+    }
+
+    /// Scales a pixel constant tuned at `DESIGN_PROSE_PX`.
+    fn scale(&self) -> f32 {
+        self.options.layout.prose_px / DESIGN_PROSE_PX
+    }
+
+    fn px(&self, design_px: u32) -> u32 {
+        (design_px as f32 * self.scale()).round() as u32
+    }
+
+    fn font_px(&self, design_size: f32) -> f32 {
+        (design_size + 2.0) * 1.5 * self.scale()
+    }
+
+    fn line_px(&self, design_line_height: f32) -> f32 {
+        design_line_height * 1.5 * self.scale()
+    }
+
+    /// Inline code is drawn this much larger than the text around it, so in a
+    /// paragraph it is exactly the monospace size that matches the terminal.
+    fn code_scale(&self) -> f32 {
+        self.options.layout.mono_px / self.options.layout.prose_px
+    }
+
+    /// Quoted text is muted, as a quote's only cue besides its bar.
+    fn text_color(&self) -> image::Rgba<u8> {
+        if self.ctx.quote_depth > 0 {
+            self.theme.muted_text
+        } else {
+            self.theme.text
         }
     }
 
     fn content_width(&self) -> u32 {
-        self.options.width_px.saturating_sub(48).max(120)
+        self.page_width().saturating_sub(self.px(48)).max(120)
     }
 
     fn render_block<'a>(
         &mut self,
         node: &'a AstNode<'a>,
-        blocks: &mut Vec<RgbaImage>,
+        blocks: &mut Vec<Block>,
     ) -> Result<()> {
         match &node.data.borrow().value {
             NodeValue::Heading(heading) => {
@@ -151,14 +337,16 @@ impl MarkdownRenderer {
                 for span in &mut spans {
                     span.style.bold = true;
                 }
-                let font_size = markdown_font_size(match heading.level {
-                    1 => 34.0,
-                    2 => 28.0,
-                    3 => 23.0,
-                    4 => 20.0,
-                    _ => 18.0,
-                });
-                blocks.push(self.text_block(spans, font_size, font_size * 1.28, 22, 10));
+                let font_size = self.options.layout.heading_px(heading.level);
+                let image = self.text_block(
+                    spans,
+                    font_size,
+                    font_size * 1.28,
+                    self.px(22),
+                    self.px(10),
+                    true,
+                );
+                self.push_painted(blocks, image);
             }
             NodeValue::Paragraph => {
                 let mut units = Vec::new();
@@ -167,23 +355,40 @@ impl MarkdownRenderer {
             }
             NodeValue::CodeBlock(code) => {
                 if code.info.trim().eq_ignore_ascii_case("mermaid") {
-                    blocks.push(self.render_mermaid_block(&code.literal));
+                    let image = self.render_mermaid_block(&code.literal);
+                    self.push_painted(blocks, image);
                 } else {
-                    blocks.push(self.code_block(&code.literal));
+                    let language = code.info.split_whitespace().next().map(str::to_string);
+                    blocks.push(self.code(language, &code.literal));
                 }
             }
-            NodeValue::ThematicBreak => blocks.push(self.rule_block()),
-            NodeValue::Table(table) => blocks.push(self.table_block(node, &table.alignments)?),
-            NodeValue::BlockQuote => blocks.push(self.blockquote_block(node)),
+            NodeValue::ThematicBreak => {
+                let image = self.rule_block();
+                self.push_painted(blocks, image);
+            }
+            NodeValue::Table(table) => {
+                let image = self.table_block(node, &table.alignments)?;
+                self.push_painted(blocks, image);
+            }
+            NodeValue::BlockQuote => {
+                let saved = self.ctx;
+                self.ctx.quote_depth = saved.quote_depth.saturating_add(1);
+                let result = node
+                    .children()
+                    .try_for_each(|child| self.render_block(child, blocks));
+                self.ctx = saved;
+                result?;
+            }
             NodeValue::List(list) => self.render_list(node, *list, blocks)?,
             NodeValue::HtmlBlock(html) => {
                 if is_html_comment(&html.literal) {
                     return Ok(());
                 }
                 if let Some(image) = parse_html_image(&html.literal) {
-                    blocks.push(self.image_block(&image.url, &image.alt, image.width_px));
+                    let image = self.image_block(&image.url, &image.alt, image.width_px);
+                    self.push_painted(blocks, image);
                 } else {
-                    blocks.push(self.code_block(&html.literal));
+                    blocks.push(self.code(None, &html.literal));
                 }
             }
             NodeValue::Document => {
@@ -203,7 +408,7 @@ impl MarkdownRenderer {
     fn render_paragraph_units(
         &mut self,
         units: Vec<ParagraphUnit>,
-        blocks: &mut Vec<RgbaImage>,
+        blocks: &mut Vec<Block>,
     ) -> Result<()> {
         let mut pending_text = Vec::new();
         for unit in units {
@@ -211,14 +416,17 @@ impl MarkdownRenderer {
                 ParagraphUnit::Text(span) => pending_text.push(span),
                 ParagraphUnit::Image { url, alt, width_px } => {
                     if !pending_text.is_empty() {
-                        blocks.push(self.paragraph_block(std::mem::take(&mut pending_text)));
+                        let image = self.paragraph_block(std::mem::take(&mut pending_text));
+                        self.push_painted(blocks, image);
                     }
-                    blocks.push(self.image_block(&url, &alt, width_px));
+                    let image = self.image_block(&url, &alt, width_px);
+                    self.push_painted(blocks, image);
                 }
             }
         }
         if !pending_text.is_empty() {
-            blocks.push(self.paragraph_block(pending_text));
+            let image = self.paragraph_block(pending_text);
+            self.push_painted(blocks, image);
         }
         Ok(())
     }
@@ -227,34 +435,54 @@ impl MarkdownRenderer {
         &mut self,
         node: &'a AstNode<'a>,
         list: comrak::nodes::NodeList,
-        blocks: &mut Vec<RgbaImage>,
+        blocks: &mut Vec<Block>,
     ) -> Result<()> {
         let mut ordinal = list.start.max(1);
         for item in node.children() {
             let marker = match list.list_type {
-                ListType::Bullet => "- ".to_string(),
+                ListType::Bullet => "\u{2022}".to_string(),
                 ListType::Ordered => {
-                    let marker = format!("{ordinal}. ");
+                    let marker = format!("{ordinal}.");
                     ordinal += 1;
                     marker
                 }
             };
-            let mut spans = vec![TextSpan {
-                text: marker,
-                style: TextStyle {
-                    bold: true,
-                    ..TextStyle::default()
-                },
-            }];
-            spans.extend(collect_rich_text(item));
-            blocks.push(self.indented_text_block(
-                spans,
-                markdown_font_size(16.0),
-                markdown_line_height(22.0),
-                46,
-            ));
+            let start = blocks.len();
+            let saved = self.ctx;
+            self.ctx = Placement {
+                indent_px: saved.indent_px + self.list_indent_px(),
+                in_list: true,
+                ..saved
+            };
+            let result = item
+                .children()
+                .try_for_each(|child| self.render_block(child, blocks));
+            self.ctx = saved;
+            result?;
+
+            // The marker hangs in the indent left of the item's first painted block.
+            let marker = self.marker_block(&marker);
+            let marker = self.place(marker);
+            match blocks.get_mut(start) {
+                Some(Block::Painted(first)) => image::imageops::overlay(first, &marker, 0, 0),
+                _ => blocks.insert(start, Block::Painted(marker)),
+            }
         }
         Ok(())
+    }
+
+    fn marker_block(&mut self, marker: &str) -> RgbaImage {
+        let spans = vec![TextSpan {
+            text: marker.to_string(),
+            style: TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+        }];
+        let mut options = self.list_text_options();
+        // Clear, so laying it over the item's first block covers only the glyphs.
+        options.background = rgba(0, 0, 0, 0);
+        self.text.render_text_block(&spans, &options)
     }
 
     fn render_mermaid_block(&mut self, source: &str) -> RgbaImage {
@@ -263,22 +491,28 @@ impl MarkdownRenderer {
             &MermaidRenderOptions {
                 theme: self.options.theme,
                 zoom: self.options.zoom,
+                transparent: self.options.transparent,
             },
         ) {
             Ok(image) => self.framed_image_block(resize_to_width(&image, self.content_width())),
             Err(error) => {
-                render_error_block(source, &error, self.options.width_px, self.options.theme)
+                render_error_block(source, &error, self.page_width(), self.options.theme)
             }
         }
     }
 
     fn paragraph_block(&mut self, spans: Vec<TextSpan>) -> RgbaImage {
+        if self.ctx.in_list {
+            let options = self.list_text_options();
+            return self.text.render_text_block(&normalize_spans(spans), &options);
+        }
         self.text_block(
             spans,
-            markdown_font_size(17.0),
-            markdown_line_height(25.0),
-            24,
-            12,
+            self.font_px(17.0),
+            self.line_px(25.0),
+            self.px(24),
+            self.px(12),
+            false,
         )
     }
 
@@ -289,46 +523,43 @@ impl MarkdownRenderer {
         line_height: f32,
         padding_x: u32,
         padding_y: u32,
+        heading: bool,
     ) -> RgbaImage {
         self.text.render_text_block(
             &normalize_spans(spans),
             &TextBlockOptions {
-                width: self.options.width_px,
+                width: self.page_width(),
                 padding_x,
                 padding_y,
                 font_size,
                 line_height,
-                background: self.theme.background,
-                default_color: self.theme.text,
+                background: self.page_bg(),
+                default_color: self.text_color(),
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
+                heading,
+                code_scale: self.code_scale(),
             },
         )
     }
 
-    fn indented_text_block(
-        &mut self,
-        spans: Vec<TextSpan>,
-        font_size: f32,
-        line_height: f32,
-        padding_x: u32,
-    ) -> RgbaImage {
-        self.text.render_text_block(
-            &normalize_spans(spans),
-            &TextBlockOptions {
-                width: self.options.width_px,
-                padding_x,
-                padding_y: 4,
-                font_size,
-                line_height,
-                background: self.theme.background,
-                default_color: self.theme.text,
-                link_color: self.theme.link,
-                code_color: self.theme.code_text,
-                code_background: self.theme.code_bg,
-            },
-        )
+    /// List items are drawn tighter and slightly smaller than paragraphs.
+    fn list_text_options(&self) -> TextBlockOptions {
+        TextBlockOptions {
+            width: self.page_width(),
+            padding_x: self.px(24),
+            padding_y: self.px(4),
+            font_size: self.font_px(16.0),
+            line_height: self.line_px(22.0),
+            background: self.page_bg(),
+            default_color: self.text_color(),
+            link_color: self.theme.link,
+            code_color: self.theme.code_text,
+            code_background: self.theme.code_bg,
+            heading: false,
+            code_scale: self.code_scale(),
+        }
     }
 
     fn code_block(&mut self, literal: &str) -> RgbaImage {
@@ -336,52 +567,32 @@ impl MarkdownRenderer {
         self.text.render_text_block(
             &spans,
             &TextBlockOptions {
-                width: self.options.width_px,
-                padding_x: 24,
-                padding_y: 14,
-                font_size: markdown_font_size(15.0),
-                line_height: markdown_line_height(22.0),
+                width: self.page_width(),
+                padding_x: self.px(24),
+                padding_y: self.px(14),
+                font_size: self.font_px(15.0),
+                line_height: self.line_px(22.0),
                 background: self.theme.code_bg,
                 default_color: self.theme.text,
                 link_color: self.theme.link,
                 code_color: self.theme.code_text,
                 code_background: self.theme.code_bg,
+                heading: false,
+                code_scale: self.code_scale(),
             },
         )
     }
 
     fn rule_block(&self) -> RgbaImage {
-        let mut canvas = Canvas::new(self.options.width_px, 24, self.theme.background);
-        canvas.fill_rect(24, 11, self.content_width(), 2, self.theme.border);
+        let mut canvas = Canvas::new(self.page_width(), self.px(24), self.page_bg());
+        canvas.fill_rect(
+            self.px(24) as i32,
+            self.px(11) as i32,
+            self.content_width(),
+            self.px(2).max(1),
+            self.theme.border,
+        );
         canvas.into_image()
-    }
-
-    fn blockquote_block<'a>(&mut self, node: &'a AstNode<'a>) -> RgbaImage {
-        let spans = collect_rich_text(node);
-        let mut block = self.text.render_text_block(
-            &normalize_spans(spans),
-            &TextBlockOptions {
-                width: self.options.width_px.saturating_sub(24),
-                padding_x: 18,
-                padding_y: 12,
-                font_size: markdown_font_size(16.0),
-                line_height: markdown_line_height(24.0),
-                background: self.theme.blockquote_bg,
-                default_color: self.theme.muted_text,
-                link_color: self.theme.link,
-                code_color: self.theme.code_text,
-                code_background: self.theme.code_bg,
-            },
-        );
-        let mut canvas = Canvas::new(
-            self.options.width_px,
-            block.height() + 8,
-            self.theme.background,
-        );
-        canvas.fill_rect(24, 4, 4, block.height(), self.theme.blockquote_bar);
-        canvas.overlay(30, 4, &block);
-        block = canvas.into_image();
-        block
     }
 
     fn table_block<'a>(
@@ -391,7 +602,7 @@ impl MarkdownRenderer {
     ) -> Result<RgbaImage> {
         let rows = table_rows(node);
         if rows.is_empty() {
-            return Ok(spacer(self.options.width_px, 1, self.theme.background));
+            return Ok(spacer(self.page_width(), 1, self.page_bg()));
         }
 
         let column_count = rows
@@ -401,7 +612,7 @@ impl MarkdownRenderer {
             .unwrap_or(0)
             .max(alignments.len());
         if column_count == 0 {
-            return Ok(spacer(self.options.width_px, 1, self.theme.background));
+            return Ok(spacer(self.page_width(), 1, self.page_bg()));
         }
 
         let available = self.content_width().saturating_sub(column_count as u32 + 1);
@@ -422,19 +633,21 @@ impl MarkdownRenderer {
                     &normalize_spans(spans),
                     &TextBlockOptions {
                         width: widths[col],
-                        padding_x: 8,
-                        padding_y: 7,
-                        font_size: markdown_font_size(14.0),
-                        line_height: markdown_line_height(20.0),
+                        padding_x: self.px(8),
+                        padding_y: self.px(7),
+                        font_size: self.font_px(14.0),
+                        line_height: self.line_px(20.0),
                         background: if rendered_rows.is_empty() {
                             self.theme.table_header_bg
                         } else {
-                            self.theme.background
+                            self.page_bg()
                         },
                         default_color: self.theme.text,
                         link_color: self.theme.link,
                         code_color: self.theme.code_text,
                         code_background: self.theme.code_bg,
+                heading: false,
+                code_scale: self.code_scale(),
                     },
                 );
                 row_height = row_height.max(cell.height());
@@ -445,14 +658,14 @@ impl MarkdownRenderer {
         }
 
         let table_width: u32 = widths.iter().sum::<u32>() + column_count as u32 + 1;
-        let left = 24i32;
+        let left = self.px(24) as i32;
         let mut canvas = Canvas::new(
-            self.options.width_px,
-            table_height + 16,
-            self.theme.background,
+            self.page_width(),
+            table_height + self.px(16),
+            self.page_bg(),
         );
-        let mut y = 8i32;
-        canvas.fill_rect(left, y, table_width, table_height, self.theme.background);
+        let mut y = self.px(8) as i32;
+        canvas.fill_rect(left, y, table_width, table_height, self.page_bg());
         canvas.stroke_rect(left, y, table_width, table_height, self.theme.border);
         y += 1;
         for (row_idx, (cells, row_height)) in rendered_rows.iter().enumerate() {
@@ -461,7 +674,7 @@ impl MarkdownRenderer {
                 let cell_bg = if row_idx == 0 {
                     self.theme.table_header_bg
                 } else {
-                    self.theme.background
+                    self.page_bg()
                 };
                 canvas.fill_rect(x, y, widths[col_idx], *row_height, cell_bg);
                 canvas.overlay(x, y, cell);
@@ -481,6 +694,8 @@ impl MarkdownRenderer {
             Ok(image) => {
                 let content_width = self.content_width();
                 let image = if let Some(width) = width_px {
+                    let width = (width as f32 * self.page_width() as f32 / DESIGN_PAGE_WIDTH_PX)
+                        .round() as u32;
                     resize_to_exact_width(&image, width.min(content_width).max(1))
                 } else {
                     resize_to_width(&image, content_width)
@@ -493,12 +708,12 @@ impl MarkdownRenderer {
 
     fn framed_image_block(&self, image: RgbaImage) -> RgbaImage {
         let mut canvas = Canvas::new(
-            self.options.width_px,
-            image.height().saturating_add(18),
-            self.theme.background,
+            self.page_width(),
+            image.height().saturating_add(self.px(18)),
+            self.page_bg(),
         );
-        let x = 24 + (self.content_width().saturating_sub(image.width()) / 2) as i32;
-        canvas.overlay(x, 9, &image);
+        let x = self.px(24) as i32 + (self.content_width().saturating_sub(image.width()) / 2) as i32;
+        canvas.overlay(x, self.px(9) as i32, &image);
         canvas.into_image()
     }
 
@@ -526,27 +741,21 @@ impl MarkdownRenderer {
         self.text.render_text_block(
             &text,
             &TextBlockOptions {
-                width: self.options.width_px,
-                padding_x: 24,
-                padding_y: 12,
-                font_size: markdown_font_size(15.0),
-                line_height: markdown_line_height(21.0),
+                width: self.page_width(),
+                padding_x: self.px(24),
+                padding_y: self.px(12),
+                font_size: self.font_px(15.0),
+                line_height: self.line_px(21.0),
                 background: self.theme.error_bg,
                 default_color: self.theme.error_text,
                 link_color: self.theme.link,
                 code_color: self.theme.error_text,
                 code_background: rgba(0, 0, 0, 20),
+                heading: false,
+                code_scale: self.code_scale(),
             },
         )
     }
-}
-
-fn markdown_font_size(size: f32) -> f32 {
-    (size + MARKDOWN_FONT_SIZE_BUMP) * MARKDOWN_FONT_SCALE
-}
-
-fn markdown_line_height(line_height: f32) -> f32 {
-    line_height * MARKDOWN_FONT_SCALE
 }
 
 fn collect_inline_children<'a>(
@@ -1061,47 +1270,6 @@ fn spacer(width: u32, height: u32, color: image::Rgba<u8>) -> RgbaImage {
     RgbaImage::from_pixel(width.max(1), height.max(1), color)
 }
 
-fn blocks_to_strips(
-    blocks: Vec<RgbaImage>,
-    width: u32,
-    background: image::Rgba<u8>,
-    strip_height: u32,
-) -> Result<Vec<RenderedImage>> {
-    let mut strips = Vec::new();
-    let mut current = Canvas::new(width, strip_height, background);
-    let mut y = 0u32;
-
-    for block in blocks {
-        let mut offset = 0u32;
-        while offset < block.height() {
-            if y >= strip_height {
-                strips.push(RenderedImage::from_rgba_owned(current.into_image())?);
-                current = Canvas::new(width, strip_height, background);
-                y = 0;
-            }
-            let remaining = block.height() - offset;
-            let available = strip_height - y;
-            let take = remaining.min(available);
-            let crop = image::imageops::crop_imm(&block, 0, offset, block.width(), take).to_image();
-            current.overlay(0, y as i32, &crop);
-            y += take;
-            offset += take;
-            if y >= strip_height {
-                strips.push(RenderedImage::from_rgba_owned(current.into_image())?);
-                current = Canvas::new(width, strip_height, background);
-                y = 0;
-            }
-        }
-    }
-
-    if y > 0 || strips.is_empty() {
-        let image =
-            image::imageops::crop_imm(&current.into_image(), 0, 0, width, y.max(1)).to_image();
-        strips.push(RenderedImage::from_rgba_owned(image)?);
-    }
-    Ok(strips)
-}
-
 fn blocks_to_image(blocks: Vec<RgbaImage>, width: u32, background: image::Rgba<u8>) -> RgbaImage {
     let height = blocks
         .iter()
@@ -1127,23 +1295,192 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::render::{image_renderer::RenderedImage, layout::Sizes};
+
+    fn layout(cols: u16) -> Layout {
+        Layout {
+            cols,
+            cell_width_px: 15,
+            cell_height_px: 38,
+            mono_px: 30.0,
+            prose_px: 28.5,
+            sizes: Sizes::default(),
+        }
+    }
 
     fn opts() -> MarkdownRenderOptions {
         MarkdownRenderOptions {
-            width_px: 420,
-            strip_height_px: 500,
+            layout: layout(28),
             theme: ThemeMode::Dark,
             zoom: 2.0,
+            transparent: false,
+            fonts: FontSet::bundled(),
+        }
+    }
+
+    fn painted(blocks: &[Block]) -> Vec<&RgbaImage> {
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Painted(image) => Some(image),
+                Block::Code(_) => None,
+            })
+            .collect()
+    }
+
+    fn ink_height(image: &RgbaImage) -> u32 {
+        let rows: Vec<u32> = (0..image.height())
+            .filter(|&y| (0..image.width()).any(|x| image.get_pixel(x, y)[3] > 0))
+            .collect();
+        rows.last().map_or(0, |last| last - rows[0] + 1)
+    }
+
+    #[test]
+    fn a_code_fence_splits_output_into_painted_code_painted() {
+        let blocks =
+            render_markdown_document("para\n\n```rust\nfn x() {}\n```\n\npara", None, &opts())
+                .unwrap();
+        assert!(
+            matches!(&blocks[..], [Block::Painted(_), Block::Code(code), Block::Painted(_)]
+                if code.language.as_deref() == Some("rust") && code.text.contains("fn x()")),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn painted_blocks_fill_whole_terminal_rows() {
+        let options = MarkdownRenderOptions {
+            layout: layout(80),
+            transparent: true,
+            ..opts()
+        };
+        let doc = "# Title\n\nSome *prose* with `code`.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n";
+        let blocks = render_markdown_document(doc, None, &options).unwrap();
+        assert!(!blocks.is_empty());
+        for image in painted(&blocks) {
+            assert_eq!(image.width(), 1200);
+            assert_eq!(image.height() % 38, 0, "height {}", image.height());
         }
     }
 
     #[test]
+    fn a_mermaid_fence_stays_a_painted_diagram() {
+        let blocks =
+            render_markdown_document("```mermaid\ngraph LR\n  A --> B\n```\n", None, &opts())
+                .unwrap();
+        assert!(matches!(&blocks[..], [Block::Painted(_)]), "{blocks:?}");
+    }
+
+    #[test]
+    fn an_html_block_prints_as_code_without_a_language() {
+        let blocks = render_markdown_document("<div>\nhi\n</div>\n", None, &opts()).unwrap();
+        assert!(
+            matches!(&blocks[..], [Block::Code(code)] if code.language.is_none()),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_document_prints_nothing() {
+        assert!(render_markdown_document("", None, &opts()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_document_that_is_only_code_is_one_code_block() {
+        let blocks = render_markdown_document("```\nx\n```\n", None, &opts()).unwrap();
+        assert!(matches!(&blocks[..], [Block::Code(_)]), "{blocks:?}");
+    }
+
+    fn first_ink_x(image: &RgbaImage) -> u32 {
+        (0..image.width())
+            .find(|&x| (0..image.height()).any(|y| image.get_pixel(x, y)[3] > 0))
+            .unwrap_or(u32::MAX)
+    }
+
+    fn transparent_opts() -> MarkdownRenderOptions {
+        MarkdownRenderOptions {
+            layout: layout(60),
+            transparent: true,
+            ..opts()
+        }
+    }
+
+    fn only_code(blocks: &[Block]) -> &CodeBlock {
+        let codes: Vec<&CodeBlock> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Code(code) => Some(code),
+                Block::Painted(_) => None,
+            })
+            .collect();
+        assert_eq!(codes.len(), 1, "{blocks:?}");
+        codes[0]
+    }
+
+    #[test]
+    fn a_nested_list_item_is_its_own_block_and_indented_further() {
+        let blocks = render_markdown_document("- two\n  - nested\n", None, &transparent_opts()).unwrap();
+        let images = painted(&blocks);
+        assert_eq!(images.len(), 2, "{blocks:?}");
+        assert!(first_ink_x(images[1]) > first_ink_x(images[0]));
+    }
+
+    #[test]
+    fn a_code_block_in_a_list_item_is_indented_code() {
+        let doc = "1. Install:\n\n   ```sh\n   cargo install x\n   ```\n";
+        let blocks = render_markdown_document(doc, None, &transparent_opts()).unwrap();
+        let code = only_code(&blocks);
+        assert!(code.text.contains("cargo install x"));
+        assert!(code.indent_cols > 0, "{code:?}");
+        assert_eq!(code.quote_depth, 0);
+    }
+
+    #[test]
+    fn a_code_block_in_a_quote_carries_the_quote_depth() {
+        let doc = "> text\n>\n> ```\n> x\n> ```\n";
+        let blocks = render_markdown_document(doc, None, &transparent_opts()).unwrap();
+        assert_eq!(only_code(&blocks).quote_depth, 1);
+        assert!(matches!(blocks[0], Block::Painted(_)), "{blocks:?}");
+    }
+
+    #[test]
+    fn a_list_item_that_starts_with_code_still_shows_its_marker() {
+        let doc = "- ```\n  x\n  ```\n";
+        let blocks = render_markdown_document(doc, None, &transparent_opts()).unwrap();
+        assert!(matches!(&blocks[..], [Block::Painted(_), Block::Code(_)]), "{blocks:?}");
+    }
+
+    #[test]
+    fn heading_text_is_taller_than_prose_text() {
+        let options = MarkdownRenderOptions {
+            transparent: true,
+            ..opts()
+        };
+        let heading = render_markdown_document("# Hx", None, &options).unwrap();
+        let prose = render_markdown_document("Hx", None, &options).unwrap();
+        assert!(ink_height(painted(&heading)[0]) > ink_height(painted(&prose)[0]));
+    }
+
+    #[test]
+    fn transparent_page_has_a_clear_background_behind_visible_text() {
+        let options = MarkdownRenderOptions {
+            transparent: true,
+            ..opts()
+        };
+        let blocks = render_markdown_document("Hello", None, &options).unwrap();
+        let image = painted(&blocks)[0];
+        assert_eq!(image.get_pixel(0, 0)[3], 0);
+        assert!(image.pixels().any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
     fn renders_basic_markdown_to_image() {
-        let images =
+        let blocks =
             render_markdown_document("# Title\n\nHello **world**.", None, &opts()).unwrap();
+        let images = painted(&blocks);
         assert!(!images.is_empty());
-        assert!(images[0].width > 0);
-        assert!(images[0].height > 0);
+        assert!(images[0].width() > 0);
+        assert!(images[0].height() > 0);
     }
 
     #[test]
@@ -1184,8 +1521,7 @@ mod tests {
 
     #[test]
     fn block_html_comments_are_ignored() {
-        let (blocks, _, _, _) =
-            render_markdown_blocks("<!-- hidden -->\n\nvisible", None, &opts()).unwrap();
+        let blocks = render_markdown_blocks("<!-- hidden -->\n\nvisible", None, &opts()).unwrap();
         assert_eq!(blocks.len(), 1);
     }
 
@@ -1259,9 +1595,9 @@ mod tests {
 
     #[test]
     fn table_renders_with_pixels() {
-        let images =
+        let blocks =
             render_markdown_document("| A | B |\n|---|---|\n| c | d |\n", None, &opts()).unwrap();
-        let rgba = images[0].to_rgba().unwrap();
+        let rgba = painted(&blocks)[0];
         let bg = RenderTheme::for_mode(ThemeMode::Dark).background;
         assert!(rgba.pixels().any(|pixel| *pixel != bg));
     }
@@ -1290,9 +1626,10 @@ mod tests {
         let options = opts();
         let theme = RenderTheme::for_mode(options.theme);
         let mut renderer = MarkdownRenderer::new(options, theme, Some(dir.clone()));
+        // 100 px on the 2040 px reference page is 21 px on this 420 px page.
         let block = renderer.image_block("one.png", "", Some(100));
         assert_eq!(block.width(), 420);
-        assert_eq!(block.height(), 218);
+        assert_eq!(block.height(), 42 + 18);
 
         let _ = fs::remove_file(file);
         let _ = fs::remove_dir(dir);

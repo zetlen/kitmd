@@ -13,7 +13,9 @@
 
 ## Install
 
-    cargo install kitmd
+This is a fork of [wensheng/kitmd](https://github.com/wensheng/kitmd). Install it from this repository:
+
+    cargo install --git https://github.com/zetlen/kitmd
 
 ---
 
@@ -58,6 +60,8 @@ flowchart TD
     detect -->|Mermaid| mermaid["Rust Mermaid parser and layout"]
 
     markdown --> blocks["Markdown block renderer"]
+    markdown --> code["Code blocks"]
+    code -->|Terminal| text["Highlighted terminal text"]
     mermaid --> svg["Mermaid SVG renderer"]
 
     assets["Local images and bundled fonts"] --> blocks
@@ -79,9 +83,40 @@ kitmd keeps the hot path local: Markdown is parsed with Comrak’s GFM extension
 ## CLI
 
 ```text
-kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme dark|light] [--zoom RATIO] [--output FILE.png] <FILE|->
+kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme auto|dark|light]
+      [--prose-font F] [--heading-font F] [--mono-font F] [--syntax-theme T]
+      [--zoom RATIO] [--output FILE.png] <FILE|->
 ```
 
-Markdown renders at a fixed 2040 px width (1.6x an 8.5 in letter page at 150 DPI) unless `--width-cols` is provided. Terminal output uses the terminal cell pixel size to display that width when it fits, clamping to the terminal width when needed.
+In the terminal, the page is as wide as the terminal, or `--width-cols` columns when that is narrower. Every image is painted at exactly the pixel size of the cells it covers, on a transparent background, so the terminal's own background shows through. Text sizes come from the terminal's cell size: inline code is drawn at the size the monospace font needs to fill one cell per character.
 
-`--output` writes a PNG file and skips terminal rendering. Markdown exports as one tall PNG; Mermaid exports the rendered diagram PNG directly.
+Code blocks print as terminal text with syntax highlighting, so they can be selected and copied. This includes code blocks inside list items and quotes.
+
+`--theme auto`, the default, asks the terminal for its background colour and picks dark or light text to match. If the terminal does not answer, kitmd uses dark.
+
+`--output` writes a PNG file and skips terminal rendering. Markdown exports as one opaque PNG, 2040 px wide, with code blocks painted; Mermaid exports the rendered diagram PNG directly.
+
+## Configuration
+
+kitmd reads `$XDG_CONFIG_HOME/kitmd/config.toml`, or `~/.config/kitmd/config.toml` when `XDG_CONFIG_HOME` is not set. Every key is optional, and the command-line flags override the file.
+
+```toml
+theme = "auto"                    # "auto", "dark", or "light"
+syntax_theme = "base16-ocean.dark"
+
+[fonts]
+prose = "Mona Sans"
+heading = "Mona Sans"
+mono = "IosevkaTermSlab Nerd Font Propo"
+
+[sizes]
+prose = 1.0
+h1 = 2.0
+h2 = 1.6
+h3 = 1.3
+h4 = 1.15
+h5 = 1.0
+h6 = 1.0
+```
+
+Fonts can be any installed family. A family that is not installed prints a warning and falls back to the bundled Mona Sans or Monaspace Neon. Set `fonts.mono` to your terminal's font so inline code matches the code blocks printed beside it. Sizes are multipliers: `prose` scales body text, and `h1` to `h6` are relative to body text.
