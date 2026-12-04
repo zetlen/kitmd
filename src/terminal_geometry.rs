@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use crate::render::image_renderer::ThemeMode;
+
 const DEFAULT_CELL_WIDTH_PX: u32 = 10;
 const DEFAULT_CELL_HEIGHT_PX: u32 = 20;
 const CSI_CELL_SIZE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -115,6 +117,43 @@ fn ioctl_winsize() -> Option<RawWinsize> {
 
 #[cfg(unix)]
 fn query_cell_size_with_csi() -> Option<(u32, u32)> {
+    query_tty(b"\x1b[16t", parse_csi_16t_response)
+}
+
+/// The terminal's background colour, from an `OSC 11` query. `None` when there
+/// is no terminal or it does not answer within the timeout.
+#[cfg(unix)]
+pub(crate) fn query_background_rgb() -> Option<(u8, u8, u8)> {
+    query_tty(b"\x1b]11;?\x1b\\", parse_osc11_response)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn query_background_rgb() -> Option<(u8, u8, u8)> {
+    None
+}
+
+/// Dark text palette for dark backgrounds, by sRGB relative luminance.
+pub(crate) fn palette_for((r, g, b): (u8, u8, u8)) -> ThemeMode {
+    let linear = |c: u8| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    if luminance < 0.5 {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    }
+}
+
+/// Writes `request` to the controlling terminal in raw mode and reads until
+/// `parse` recognises a reply or the timeout passes.
+#[cfg(unix)]
+fn query_tty<T>(request: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
@@ -155,7 +194,7 @@ fn query_cell_size_with_csi() -> Option<(u32, u32)> {
     }
     let _restore = TermiosRestore { fd, original };
 
-    tty.write_all(b"\x1b[16t").ok()?;
+    tty.write_all(request).ok()?;
     tty.flush().ok()?;
 
     let deadline = Instant::now() + CSI_CELL_SIZE_TIMEOUT;
@@ -179,8 +218,8 @@ fn query_cell_size_with_csi() -> Option<(u32, u32)> {
             Ok(0) => break,
             Ok(n) => {
                 response.extend_from_slice(&buf[..n]);
-                if let Some(cell_size) = parse_csi_16t_response(&response) {
-                    return Some(cell_size);
+                if let Some(value) = parse(&response) {
+                    return Some(value);
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -188,7 +227,21 @@ fn query_cell_size_with_csi() -> Option<(u32, u32)> {
         }
     }
 
-    parse_csi_16t_response(&response)
+    parse(&response)
+}
+
+fn parse_osc11_response(data: &[u8]) -> Option<(u8, u8, u8)> {
+    const PREFIX: &str = "\x1b]11;rgb:";
+    let text = String::from_utf8_lossy(data);
+    let start = text.find(PREFIX)? + PREFIX.len();
+    let rest = &text[start..];
+    let end = rest.find(['\x07', '\x1b'])?;
+    let mut channels = rest[..end].split('/').map(|hex| {
+        // Keep the high byte of 16-bit channels; 8-bit channels are used as is.
+        let high = hex.get(..2.min(hex.len()))?;
+        u8::from_str_radix(high, 16).ok()
+    });
+    Some((channels.next()??, channels.next()??, channels.next()??))
 }
 
 #[cfg(not(unix))]
@@ -217,6 +270,26 @@ fn parse_csi_16t_response(data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_background_colour_reply_ended_by_bel_or_st() {
+        assert_eq!(
+            parse_osc11_response(b"\x1b]11;rgb:1414/1818/1c1c\x07"),
+            Some((0x14, 0x18, 0x1c))
+        );
+        assert_eq!(
+            parse_osc11_response(b"noise\x1b]11;rgb:ff/ff/ff\x1b\\"),
+            Some((255, 255, 255))
+        );
+        assert_eq!(parse_osc11_response(b"\x1b]11;rgb:zz/00/00\x07"), None);
+    }
+
+    #[test]
+    fn dark_backgrounds_pick_the_dark_palette_and_light_ones_the_light() {
+        assert_eq!(palette_for((0x14, 0x18, 0x1c)), ThemeMode::Dark);
+        assert_eq!(palette_for((250, 250, 248)), ThemeMode::Light);
+        assert_eq!(palette_for((0x80, 0x80, 0x80)), ThemeMode::Dark);
+    }
 
     #[test]
     fn parses_csi_16t_cell_size_response() {

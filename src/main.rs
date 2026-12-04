@@ -26,7 +26,7 @@ use crate::render::{
     },
     mermaid::{MermaidRenderOptions, render_mermaid_png},
 };
-use crate::terminal_geometry::TerminalGeometry;
+use crate::terminal_geometry::{TerminalGeometry, palette_for, query_background_rgb};
 
 const DEFAULT_RENDER_ZOOM: f32 = 2.0;
 const DEFAULT_ZOOM_MULTIPLIER: f32 = 1.0;
@@ -50,9 +50,25 @@ struct Args {
     #[arg(long = "width-cols")]
     width_cols: Option<u16>,
 
-    /// Raster theme.
-    #[arg(long = "theme", value_enum, default_value_t = ThemeArg::Dark)]
-    theme: ThemeArg,
+    /// Text colours. "auto" asks the terminal for its background colour. [default: auto]
+    #[arg(long = "theme", value_enum)]
+    theme: Option<ThemeArg>,
+
+    /// Font family for body text. Overrides `fonts.prose` in the config file.
+    #[arg(long = "prose-font")]
+    prose_font: Option<String>,
+
+    /// Font family for headings. Overrides `fonts.heading` in the config file.
+    #[arg(long = "heading-font")]
+    heading_font: Option<String>,
+
+    /// Font family for inline code. Overrides `fonts.mono` in the config file.
+    #[arg(long = "mono-font")]
+    mono_font: Option<String>,
+
+    /// syntect theme for code blocks. Overrides `syntax_theme` in the config file.
+    #[arg(long = "syntax-theme")]
+    syntax_theme: Option<String>,
 
     /// Mermaid zoom multiplier relative to the default size. 1.5 is 150% of default, 0.5 is half default.
     #[arg(short = 'z', long = "zoom", default_value_t = DEFAULT_ZOOM_MULTIPLIER, value_parser = parse_zoom)]
@@ -72,16 +88,41 @@ enum InputType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ThemeArg {
+    Auto,
     Dark,
     Light,
 }
 
-impl From<ThemeArg> for ThemeMode {
-    fn from(value: ThemeArg) -> Self {
-        match value {
-            ThemeArg::Dark => ThemeMode::Dark,
-            ThemeArg::Light => ThemeMode::Light,
+/// The flag wins over the config file's `theme`. "auto", or neither, asks the
+/// terminal; a PNG has no terminal behind it and uses the dark palette.
+fn resolve_theme(
+    flag: Option<ThemeArg>,
+    config: Option<&str>,
+    png: bool,
+    query: impl FnOnce() -> Option<(u8, u8, u8)>,
+) -> ThemeMode {
+    let choice = flag.unwrap_or_else(|| match config {
+        Some("dark") => ThemeArg::Dark,
+        Some("light") => ThemeArg::Light,
+        Some("auto") | None => ThemeArg::Auto,
+        Some(other) => {
+            eprintln!("kitmd: unknown theme \"{other}\" in config; using auto");
+            ThemeArg::Auto
         }
+    });
+    match choice {
+        ThemeArg::Dark => ThemeMode::Dark,
+        ThemeArg::Light => ThemeMode::Light,
+        ThemeArg::Auto if png => ThemeMode::Dark,
+        ThemeArg::Auto => query().map_or(ThemeMode::Dark, palette_for),
+    }
+}
+
+fn merge_font_flags(args: &Args, config: config::FontsConfig) -> config::FontsConfig {
+    config::FontsConfig {
+        prose: args.prose_font.clone().or(config.prose),
+        heading: args.heading_font.clone().or(config.heading),
+        mono: args.mono_font.clone().or(config.mono),
     }
 }
 
@@ -144,7 +185,7 @@ impl Default for RenderSettings {
 
 fn load_settings(args: &Args) -> Result<RenderSettings> {
     let config = config::load_config(config::config_path().as_deref())?;
-    let (fonts, warnings) = resolve_fonts(&font_database(), &config.fonts);
+    let (fonts, warnings) = resolve_fonts(&font_database(), &merge_font_flags(args, config.fonts));
     for warning in warnings {
         eprintln!("kitmd: {warning}");
     }
@@ -163,11 +204,16 @@ fn load_settings(args: &Args) -> Result<RenderSettings> {
     };
     Ok(RenderSettings {
         width_cols: args.width_cols,
-        theme: ThemeMode::from(args.theme),
+        theme: resolve_theme(
+            args.theme,
+            config.theme.as_deref(),
+            args.output.is_some(),
+            query_background_rgb,
+        ),
         zoom: render_zoom(args.zoom),
         fonts,
         sizes,
-        syntax_theme: config.syntax_theme,
+        syntax_theme: args.syntax_theme.clone().or(config.syntax_theme),
     })
 }
 
@@ -267,7 +313,7 @@ fn main() -> Result<()> {
                 )?;
             } else {
                 eprintln!(
-                    "Usage: kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme dark|light] [--zoom RATIO] [--output FILE.png] <FILE|-"
+                    "Usage: kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme auto|dark|light] [--prose-font F] [--heading-font F] [--mono-font F] [--syntax-theme T] [--zoom RATIO] [--output FILE.png] <FILE|-"
                 );
             }
         }
@@ -448,6 +494,42 @@ mod tests {
             resolve_input_type(InputType::Auto, None),
             FileType::Markdown
         );
+    }
+
+    #[test]
+    fn theme_flag_beats_config_and_config_beats_the_terminal() {
+        let light_terminal = || Some((250, 250, 248));
+        assert_eq!(
+            resolve_theme(Some(ThemeArg::Dark), Some("light"), false, light_terminal),
+            ThemeMode::Dark
+        );
+        assert_eq!(resolve_theme(None, Some("dark"), false, light_terminal), ThemeMode::Dark);
+        assert_eq!(resolve_theme(None, None, false, light_terminal), ThemeMode::Light);
+        assert_eq!(resolve_theme(None, Some("auto"), false, light_terminal), ThemeMode::Light);
+    }
+
+    #[test]
+    fn auto_theme_is_dark_when_the_terminal_does_not_answer_or_for_a_png() {
+        assert_eq!(resolve_theme(None, None, false, || None), ThemeMode::Dark);
+        assert_eq!(
+            resolve_theme(Some(ThemeArg::Auto), None, true, || Some((255, 255, 255))),
+            ThemeMode::Dark
+        );
+    }
+
+    #[test]
+    fn font_flags_override_the_config_file() {
+        let args =
+            Args::try_parse_from(["kitmd", "--mono-font", "X", "--prose-font", "P", "a.md"]).unwrap();
+        let config = config::FontsConfig {
+            prose: Some("Q".to_string()),
+            heading: Some("H".to_string()),
+            mono: Some("Y".to_string()),
+        };
+        let merged = merge_font_flags(&args, config);
+        assert_eq!(merged.mono.as_deref(), Some("X"));
+        assert_eq!(merged.prose.as_deref(), Some("P"));
+        assert_eq!(merged.heading.as_deref(), Some("H"));
     }
 
     #[test]
