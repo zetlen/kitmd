@@ -107,7 +107,7 @@ Today `render_list` and `blockquote_block` flatten each list item or quote into 
 - In terminal output, the page background is fully transparent. Glyphs are written in their foreground colour with the glyph's coverage as alpha, instead of being blended onto an opaque background colour. Inline-code backgrounds, table borders, rules, and quote bars are painted in their own colours as now.
 - Text colours must contrast with a background the program does not control. At startup the program asks the terminal for its background colour with `OSC 11`, using the same raw-mode read and timeout as the existing `CSI 16 t` query. A background with relative luminance below 0.5 selects the dark palette; otherwise the light palette. If the terminal does not answer, the dark palette is used.
 - `--theme dark` or `--theme light` skips the query. The config default is `theme = "auto"`.
-- PNG output composites the page onto the palette's opaque background colour, as today.
+- Files written by `--output` are the one exception: they composite the page onto the palette's opaque background colour, as today, because a file has no terminal behind it. Images sent to the terminal are never opaque.
 
 ### PNG output uses a fixed reference geometry
 
