@@ -35,3 +35,4 @@ ttf-parser = "0.25"
 base64 = "0.22"
 libc = "0.2"
 usvg = { version = "0.47", optional = true }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }

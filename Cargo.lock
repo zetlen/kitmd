@@ -1000,6 +1000,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "syntect",
  "thiserror",
  "ttf-parser",
  "usvg",
