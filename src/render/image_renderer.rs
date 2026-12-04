@@ -14,8 +14,6 @@ pub const META_CODE: usize = 1 << 1;
 
 #[derive(Debug, Clone)]
 pub struct RenderedImage {
-    pub width: u32,
-    pub height: u32,
     pub png: Vec<u8>,
 }
 
@@ -25,13 +23,11 @@ impl RenderedImage {
     }
 
     pub fn from_rgba_owned(image: RgbaImage) -> Result<Self> {
-        let width = image.width();
-        let height = image.height();
         let mut png = Vec::new();
         DynamicImage::ImageRgba8(image)
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .context("failed to encode PNG")?;
-        Ok(Self { width, height, png })
+        Ok(Self { png })
     }
 
     #[allow(dead_code)]
@@ -156,6 +152,8 @@ pub struct TextBlockOptions {
     pub code_background: Rgba<u8>,
     /// Draw non-code text in the heading family instead of the prose family.
     pub heading: bool,
+    /// Inline code size relative to `font_size`.
+    pub code_scale: f32,
 }
 
 pub struct TextRenderer {
@@ -320,7 +318,8 @@ fn attrs_for_style<'a>(font_set: &'a FontSet, style: &TextStyle, opts: &TextBloc
     } else {
         opts.default_color
     };
-    let size = (opts.font_size * style.scale.max(0.25)).max(4.0);
+    let code_scale = if style.code { opts.code_scale } else { 1.0 };
+    let size = (opts.font_size * style.scale.max(0.25) * code_scale).max(4.0);
     let line_height = (opts.line_height * style.scale.max(0.25)).max(size);
     let mut attrs = Attrs::new()
         .color(to_cosmic(color))
@@ -519,8 +518,6 @@ mod tests {
     fn rendered_image_round_trips_png() {
         let img = RgbaImage::from_pixel(16, 12, rgba(10, 20, 30, 255));
         let rendered = RenderedImage::from_rgba(&img).unwrap();
-        assert_eq!(rendered.width, 16);
-        assert_eq!(rendered.height, 12);
         assert!(!rendered.png.is_empty());
         assert_eq!(rendered.to_rgba().unwrap().dimensions(), (16, 12));
     }
@@ -543,6 +540,7 @@ mod tests {
                 code_color: theme.code_text,
                 code_background: theme.code_bg,
                 heading: false,
+                code_scale: 1.0,
             },
         );
         assert!(image.pixels().any(|pixel| *pixel != theme.background));

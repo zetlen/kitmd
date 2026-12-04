@@ -16,7 +16,7 @@
 - `LICENSE` and the upstream copyright notice stay unchanged.
 - Terminal output never sends an opaque image and never sends `c=` or `r=` in a kitty escape.
 - Files written by `--output` composite onto the palette's opaque background and keep a 2040-pixel page width.
-- PNG reference geometry: 170 columns, 12 by 30 pixel cells.
+- PNG reference geometry: 120 columns, 17 by 40 pixel cells.
 - Fallback cell size when nothing can be measured: 10 by 20 pixels.
 - Default syntax themes: `base16-ocean.dark` for the dark palette, `InspiredGitHub` for the light palette.
 - Config path: `$XDG_CONFIG_HOME/kitmd/config.toml` when `XDG_CONFIG_HOME` is set, otherwise `~/.config/kitmd/config.toml`.

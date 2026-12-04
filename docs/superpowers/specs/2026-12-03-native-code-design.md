@@ -111,7 +111,7 @@ Today `render_list` and `blockquote_block` flatten each list item or quote into 
 
 ### PNG output uses a fixed reference geometry
 
-`--output` does not measure the terminal, so the same command gives the same PNG everywhere. It feeds the same sizing code a fixed reference geometry: 170 columns of 12 by 30 pixel cells, a 2040-pixel page, the same width as today. The existing tests that assert a 2040-pixel width stay valid. (Design call, not discussed.)
+`--output` does not measure the terminal, so the same command gives the same PNG everywhere. It feeds the same sizing code a fixed reference geometry: 120 columns of 17 by 40 pixel cells, a 2040-pixel page, the same width as today. The existing tests that assert a 2040-pixel width stay valid. (Design call, not discussed.)
 
 ### Explicit image widths keep their proportion of the page
 

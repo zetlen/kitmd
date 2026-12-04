@@ -1,8 +1,8 @@
 //! Sizes derived from the terminal's cell size, so painted text matches the
 //! terminal's own text and every image fills whole cells.
 
-pub const REFERENCE_COLS: u16 = 170;
-pub const REFERENCE_CELL: (u32, u32) = (12, 30);
+pub const REFERENCE_COLS: u16 = 120;
+pub const REFERENCE_CELL: (u32, u32) = (17, 40);
 
 const FALLBACK_X_HEIGHT_EM: f32 = 0.5;
 const FALLBACK_ADVANCE_EM: f32 = 0.6;
@@ -30,6 +30,20 @@ fn metrics_from_units(units_per_em: u16, advance: Option<u16>, x_height: Option<
             .filter(|x| *x > 0)
             .map_or(FALLBACK_X_HEIGHT_EM, |x| f32::from(x) / upem),
     }
+}
+
+/// Metrics of the installed or bundled face for `family`, or `None` when no
+/// face of that family is loaded.
+pub fn family_metrics(database: &fontdb::Database, family: &str) -> Option<FaceMetrics> {
+    let id = database.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(family)],
+        ..fontdb::Query::default()
+    })?;
+    database
+        .with_face_data(id, |data, index| {
+            ttf_parser::Face::parse(data, index).ok().map(|face| face_metrics(&face))
+        })
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +164,14 @@ mod tests {
         let m = metrics_from_units(1000, Some(600), None);
         assert_eq!(m.x_height_em, 0.5);
         assert_eq!(m.advance_em, 0.6);
+    }
+
+    #[test]
+    fn looks_up_metrics_by_family_name() {
+        let database = crate::render::fonts::font_database();
+        let mono = family_metrics(&database, crate::render::fonts::CODE_FONT_FAMILY).unwrap();
+        assert!((mono.advance_em - 0.62).abs() < 0.01, "{mono:?}");
+        assert_eq!(family_metrics(&database, "No Such Font 123"), None);
     }
 
     #[test]

@@ -54,15 +54,6 @@ impl TerminalGeometry {
             cell_height_px: cell_height_px.max(1),
         }
     }
-
-    pub(crate) fn drawable_width_px(self, margin_cols: u16) -> u32 {
-        u32::from(self.cols.saturating_sub(margin_cols).max(1)) * self.cell_width_px
-    }
-}
-
-pub(crate) fn cells_for_pixels(pixels: u32, cell_px: u32) -> u32 {
-    let cell_px = cell_px.max(1);
-    pixels.max(1).saturating_add(cell_px - 1) / cell_px
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -226,13 +217,6 @@ fn parse_csi_16t_response(data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cells_for_pixels_rounds_up_to_occupied_cells() {
-        assert_eq!(cells_for_pixels(640, 10), 64);
-        assert_eq!(cells_for_pixels(641, 10), 65);
-        assert_eq!(cells_for_pixels(0, 10), 1);
-    }
 
     #[test]
     fn parses_csi_16t_cell_size_response() {

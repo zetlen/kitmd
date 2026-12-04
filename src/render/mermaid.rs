@@ -142,6 +142,7 @@ pub fn render_error_block(
             code_color: colors.error_text,
             code_background: rgba(0, 0, 0, 20),
             heading: false,
+            code_scale: 1.0,
         },
     )
 }
@@ -259,8 +260,8 @@ mod tests {
             &MermaidRenderOptions::default(),
         )
         .unwrap();
-        assert!(rendered.width > 0);
-        assert!(rendered.height > 0);
+        let (width, height) = rendered.to_rgba().unwrap().dimensions();
+        assert!(width > 0 && height > 0);
         assert!(!rendered.png.is_empty());
     }
 
@@ -347,8 +348,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(rendered.width > 0);
-        assert!(rendered.height > 0);
+        let (width, height) = rendered.to_rgba().unwrap().dimensions();
+        assert!(width > 0 && height > 0);
         assert!(!rendered.png.is_empty());
     }
 
@@ -371,8 +372,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(two.width >= one.width.saturating_mul(2).saturating_sub(1));
-        assert!(two.height >= one.height.saturating_mul(2).saturating_sub(1));
+        let one = one.to_rgba().unwrap();
+        let two = two.to_rgba().unwrap();
+        assert!(two.width() >= one.width().saturating_mul(2).saturating_sub(1));
+        assert!(two.height() >= one.height().saturating_mul(2).saturating_sub(1));
     }
 
     #[test]
