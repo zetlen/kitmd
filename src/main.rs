@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::render::{
     code::{CodeStyle, write_code_block},
@@ -36,9 +36,13 @@ const MIN_COLS: u16 = 20;
 #[command(
     author,
     version,
-    about = "Render Markdown and Mermaid directly in Kitty-compatible terminals"
+    about = "Render Markdown and Mermaid directly in Kitty-compatible terminals",
+    args_conflicts_with_subcommands = true
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// The file to view (.md, .markdown, .mkd, .mmd, .mermaid). Use '-' for stdin.
     file: Option<PathBuf>,
 
@@ -77,6 +81,12 @@ struct Args {
     /// Save rendered output to a PNG file instead of printing Kitty graphics.
     #[arg(short = 'o', long = "output", value_parser = parse_png_output_path)]
     output: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    /// Write a default config file, backing up any existing one.
+    InitConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -312,6 +322,19 @@ fn syntax_theme(settings: &RenderSettings, theme: ThemeMode) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::InitConfig) = args.command {
+        let path = config::config_path().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot determine config path: neither XDG_CONFIG_HOME nor HOME is set"
+            )
+        })?;
+        let outcome = config::write_default_config(&path)?;
+        if let Some(backup) = outcome.backup {
+            println!("Backed up existing config to {}", backup.display());
+        }
+        println!("Wrote config to {}", outcome.path.display());
+        return Ok(());
+    }
     let settings = load_settings(&args)?;
     let output = args.output;
     if let Some(path) = output.as_deref() {
@@ -363,7 +386,7 @@ fn main() -> Result<()> {
                 )?;
             } else {
                 eprintln!(
-                    "Usage: kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme auto|dark|light] [--prose-font F] [--heading-font F] [--mono-font F] [--syntax-theme T] [--zoom RATIO] [--output FILE.png] <FILE|-"
+                    "Usage: kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme auto|dark|light] [--prose-font F] [--heading-font F] [--mono-font F] [--syntax-theme T] [--zoom RATIO] [--output FILE.png] <FILE|->\n       kitmd init-config"
                 );
             }
         }
@@ -700,6 +723,21 @@ mod tests {
 
         let long = Args::try_parse_from(["kitmd", "--output", "out.png", "diagram.mmd"]).unwrap();
         assert_eq!(long.output.as_deref(), Some(Path::new("out.png")));
+    }
+
+    #[test]
+    fn parses_init_config_subcommand_without_breaking_file_args() {
+        let init = Args::try_parse_from(["kitmd", "init-config"]).unwrap();
+        assert_eq!(init.command, Some(Command::InitConfig));
+        assert!(init.file.is_none());
+
+        let file = Args::try_parse_from(["kitmd", "README.md"]).unwrap();
+        assert!(file.command.is_none());
+        assert_eq!(file.file.as_deref(), Some(Path::new("README.md")));
+
+        let stdin = Args::try_parse_from(["kitmd", "-"]).unwrap();
+        assert!(stdin.command.is_none());
+        assert_eq!(stdin.file.as_deref(), Some(Path::new("-")));
     }
 
     #[test]

@@ -86,6 +86,7 @@ kitmd keeps the hot path local: Markdown is parsed with Comrak’s GFM extension
 kitmd [--input-type auto|markdown|mermaid] [--width-cols N] [--theme auto|dark|light]
       [--prose-font F] [--heading-font F] [--mono-font F] [--syntax-theme T]
       [--zoom RATIO] [--output FILE.png] <FILE|->
+kitmd init-config
 ```
 
 In the terminal, the page is as wide as the terminal, or `--width-cols` columns when that is narrower. Every image is painted at exactly the pixel size of the cells it covers, on a transparent background, so the terminal's own background shows through. Text sizes come from the terminal's cell size: inline code is drawn at the size the monospace font needs to fill one cell per character.
@@ -98,7 +99,7 @@ Code blocks print as terminal text with syntax highlighting, so they can be sele
 
 ## Configuration
 
-kitmd reads `$XDG_CONFIG_HOME/kitmd/config.toml`, or `~/.config/kitmd/config.toml` when `XDG_CONFIG_HOME` is not set. Every key is optional, and the command-line flags override the file.
+kitmd reads `$XDG_CONFIG_HOME/kitmd/config.toml`, or `~/.config/kitmd/config.toml` when `XDG_CONFIG_HOME` is not set. Run `kitmd init-config` to write a default config file to that path, moving any existing file to a `.bak` backup beside it. Every key is optional, and the command-line flags override the file.
 
 ```toml
 theme = "auto"                    # "auto", "dark", or "light"

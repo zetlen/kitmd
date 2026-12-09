@@ -73,6 +73,101 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
     toml::from_str(&text).with_context(|| format!("invalid config file {}", path.display()))
 }
 
+pub const DEFAULT_CONFIG_TOML: &str = r#"# kitmd configuration
+# Command-line flags override keys in this file.
+
+theme = "auto" # "auto", "dark", or "light"
+# syntax_theme = "base16-ocean.dark" # defaults to "base16-ocean.dark" (dark) or "InspiredGitHub" (light)
+
+[fonts]
+prose = "Mona Sans"
+heading = "Mona Sans"
+# Set mono to your terminal's font so inline code matches code blocks.
+mono = "Monaspace Neon"
+
+[sizes]
+prose = 1.0
+h1 = 2.0
+h2 = 1.6
+h3 = 1.3
+h4 = 1.15
+h5 = 1.0
+h6 = 1.0
+
+[spacing]
+# Multiples of the body text size (0 is allowed for margins and gaps).
+page_margin = 0.5
+paragraph_gap = 0.5
+list_item_gap = 0.25
+list_indent = 1.2
+# Multiple of each block's font size.
+line_height = 1.25
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteConfigOutcome {
+    pub path: PathBuf,
+    pub backup: Option<PathBuf>,
+}
+
+pub fn write_default_config(path: &Path) -> Result<WriteConfigOutcome> {
+    if path.is_dir() {
+        anyhow::bail!("config path is a directory: {}", path.display());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+
+    let backup = if path.symlink_metadata().is_ok() {
+        let backup_path = next_backup_path(path)?;
+        std::fs::rename(path, &backup_path).with_context(|| {
+            format!(
+                "failed to back up {} to {}",
+                path.display(),
+                backup_path.display()
+            )
+        })?;
+        Some(backup_path)
+    } else {
+        None
+    };
+
+    std::fs::write(path, DEFAULT_CONFIG_TOML)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(WriteConfigOutcome {
+        path: path.to_path_buf(),
+        backup,
+    })
+}
+
+fn next_backup_path(path: &Path) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid config path {}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let first = parent.join(format!("{file_name}.bak"));
+    if matches!(first.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(first);
+    }
+    for index in 1u32.. {
+        let candidate = parent.join(format!("{file_name}.bak.{index}"));
+        match candidate.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect backup path {}", candidate.display())
+                });
+            }
+            Ok(_) => continue,
+        }
+    }
+    unreachable!()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +245,81 @@ line_height = 1.25
             Some(PathBuf::from("/home/u/.config/kitmd/config.toml"))
         );
         assert_eq!(config_path_from(None, None), None);
+    }
+
+    #[test]
+    fn default_config_template_parses_and_matches_runtime_defaults() {
+        let config: Config = toml::from_str(DEFAULT_CONFIG_TOML).unwrap();
+        let bundled = crate::render::fonts::FontSet::bundled();
+        let sizes = crate::render::layout::Sizes::default();
+        let spacing = crate::render::layout::Spacing::default();
+
+        assert_eq!(config.theme.as_deref(), Some("auto"));
+        assert!(config.syntax_theme.is_none());
+        assert_eq!(config.fonts.prose.as_deref(), Some(bundled.prose.as_str()));
+        assert_eq!(
+            config.fonts.heading.as_deref(),
+            Some(bundled.heading.as_str())
+        );
+        assert_eq!(config.fonts.mono.as_deref(), Some(bundled.mono.as_str()));
+        assert_eq!(config.sizes.prose, Some(sizes.prose));
+        assert_eq!(config.sizes.h1, Some(sizes.h[0]));
+        assert_eq!(config.sizes.h2, Some(sizes.h[1]));
+        assert_eq!(config.sizes.h3, Some(sizes.h[2]));
+        assert_eq!(config.sizes.h4, Some(sizes.h[3]));
+        assert_eq!(config.sizes.h5, Some(sizes.h[4]));
+        assert_eq!(config.sizes.h6, Some(sizes.h[5]));
+        assert_eq!(config.spacing.page_margin, Some(spacing.page_margin));
+        assert_eq!(config.spacing.paragraph_gap, Some(spacing.paragraph_gap));
+        assert_eq!(config.spacing.list_item_gap, Some(spacing.list_item_gap));
+        assert_eq!(config.spacing.list_indent, Some(spacing.list_indent));
+        assert_eq!(config.spacing.line_height, Some(spacing.line_height));
+    }
+
+    #[test]
+    fn write_default_config_creates_parents_and_writes_valid_toml() {
+        let dir = std::env::temp_dir().join(format!("kitmd-write-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("kitmd").join("config.toml");
+
+        let outcome = write_default_config(&path).unwrap();
+        assert_eq!(outcome.path, path);
+        assert!(outcome.backup.is_none());
+        let loaded = load_config(Some(&path)).unwrap();
+        assert_eq!(loaded.theme.as_deref(), Some("auto"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_default_config_backs_up_existing_file_without_clobbering_prior_backups() {
+        let dir = std::env::temp_dir().join(format!("kitmd-write-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        std::fs::write(&path, "theme = \"light\"\n").unwrap();
+        let first = write_default_config(&path).unwrap();
+        assert_eq!(first.backup, Some(dir.join("config.toml.bak")));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bak")).unwrap(),
+            "theme = \"light\"\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TOML);
+
+        std::fs::write(&path, "theme = \"dark\"\n").unwrap();
+        let second = write_default_config(&path).unwrap();
+        assert_eq!(second.backup, Some(dir.join("config.toml.bak.1")));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bak")).unwrap(),
+            "theme = \"light\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bak.1")).unwrap(),
+            "theme = \"dark\"\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TOML);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
