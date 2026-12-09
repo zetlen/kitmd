@@ -143,7 +143,8 @@ pub fn render_error_block(
         &TextBlockOptions {
             width,
             padding_x: 14,
-            padding_y: 12,
+            padding_top: 12,
+            padding_bottom: 12,
             font_size: 25.5,
             line_height: 31.5,
             background: colors.error_bg,

@@ -17,12 +17,12 @@ use crate::render::{
     image_renderer::{RenderTheme, RenderedImage, ThemeMode},
     kitty::print_image,
     layout::{
-        Layout, REFERENCE_CELL, REFERENCE_COLS, Sizes, family_metrics, mono_font_px,
+        Layout, REFERENCE_CELL, REFERENCE_COLS, Sizes, Spacing, family_metrics, mono_font_px,
         prose_font_px,
     },
     markdown::{
-        Block, MarkdownRenderOptions, page_margin_px, render_markdown_document,
-        render_markdown_document_image,
+        Block, MarkdownRenderOptions, max_terminal_block_height_px, page_margin_px,
+        render_markdown_document, render_markdown_document_image,
     },
     mermaid::{MermaidRenderOptions, render_mermaid_png},
 };
@@ -167,6 +167,7 @@ struct RenderSettings {
     zoom: f32,
     fonts: FontSet,
     sizes: Sizes,
+    spacing: Spacing,
     syntax_theme: Option<String>,
 }
 
@@ -178,6 +179,7 @@ impl Default for RenderSettings {
             zoom: DEFAULT_RENDER_ZOOM,
             fonts: FontSet::bundled(),
             sizes: Sizes::default(),
+            spacing: Spacing::default(),
             syntax_theme: None,
         }
     }
@@ -193,6 +195,10 @@ fn load_settings(args: &Args) -> Result<RenderSettings> {
     for warning in size_warnings {
         eprintln!("kitmd: {warning}");
     }
+    let (spacing, spacing_warnings) = spacing_from_config(&config.spacing);
+    for warning in spacing_warnings {
+        eprintln!("kitmd: {warning}");
+    }
     Ok(RenderSettings {
         width_cols: args.width_cols,
         theme: resolve_theme(
@@ -204,6 +210,7 @@ fn load_settings(args: &Args) -> Result<RenderSettings> {
         zoom: render_zoom(args.zoom),
         fonts,
         sizes,
+        spacing,
         syntax_theme: args.syntax_theme.clone().or(config.syntax_theme),
     })
 }
@@ -233,6 +240,30 @@ fn sizes_from_config(config: &config::SizesConfig) -> (Sizes, Vec<String>) {
         ],
     };
     (sizes, warnings)
+}
+
+/// Margins and gaps can be zero; list indent and line height must be positive
+/// so nested items remain distinct and text lines do not collapse.
+fn spacing_from_config(config: &config::SpacingConfig) -> (Spacing, Vec<String>) {
+    let defaults = Spacing::default();
+    let mut warnings = Vec::new();
+    let mut pick = |name: &str, value: Option<f32>, default: f32, allow_zero: bool| match value {
+        Some(v) if v.is_finite() && (if allow_zero { v >= 0.0 } else { v > 0.0 }) => v,
+        Some(v) => {
+            let kind = if allow_zero { "non-negative" } else { "positive" };
+            warnings.push(format!("spacing.{name} = {v} is not a {kind} number; using {default}"));
+            default
+        }
+        None => default,
+    };
+    let spacing = Spacing {
+        page_margin: pick("page_margin", config.page_margin, defaults.page_margin, true),
+        paragraph_gap: pick("paragraph_gap", config.paragraph_gap, defaults.paragraph_gap, true),
+        list_item_gap: pick("list_item_gap", config.list_item_gap, defaults.list_item_gap, true),
+        list_indent: pick("list_indent", config.list_indent, defaults.list_indent, false),
+        line_height: pick("line_height", config.line_height, defaults.line_height, false),
+    };
+    (spacing, warnings)
 }
 
 /// Columns the page spans: `--width-cols` when given, never wider than the
@@ -265,6 +296,7 @@ fn build_layout(cols: u16, cell: (u32, u32), settings: &RenderSettings) -> Layou
         mono_px,
         prose_px: prose_font_px(mono_px, mono, prose, settings.sizes.prose),
         sizes: settings.sizes,
+        spacing: settings.spacing,
     }
 }
 
@@ -366,6 +398,10 @@ fn render_content(
                     );
                     let options = MarkdownRenderOptions {
                         transparent: true,
+                        max_block_height_px: max_terminal_block_height_px(
+                            geometry.rows,
+                            geometry.cell_height_px,
+                        ),
                         ..MarkdownRenderOptions::new(layout, theme, settings.fonts.clone())
                     }
                     .with_zoom(zoom);
@@ -571,6 +607,44 @@ mod tests {
         let (sizes, warnings) = sizes_from_config(&config);
         assert_eq!(sizes.h[3], 1.5);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn spacing_values_out_of_range_fall_back_to_defaults_with_a_warning() {
+        let config = config::SpacingConfig {
+            page_margin: Some(-0.1),
+            paragraph_gap: Some(-1.0),
+            list_item_gap: Some(f32::NAN),
+            list_indent: Some(0.0),
+            line_height: Some(-1.0),
+        };
+        let (spacing, warnings) = spacing_from_config(&config);
+        let defaults = Spacing::default();
+        assert_eq!(spacing, defaults);
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+
+        let inf_config = config::SpacingConfig {
+            page_margin: Some(f32::INFINITY),
+            ..config::SpacingConfig::default()
+        };
+        let (spacing, warnings) = spacing_from_config(&inf_config);
+        assert_eq!(spacing.page_margin, defaults.page_margin);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn zero_margins_and_gaps_are_accepted() {
+        let config = config::SpacingConfig {
+            page_margin: Some(0.0),
+            paragraph_gap: Some(0.0),
+            list_item_gap: Some(0.0),
+            ..config::SpacingConfig::default()
+        };
+        let (spacing, warnings) = spacing_from_config(&config);
+        assert_eq!(spacing.page_margin, 0.0);
+        assert_eq!(spacing.paragraph_gap, 0.0);
+        assert_eq!(spacing.list_item_gap, 0.0);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

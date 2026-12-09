@@ -13,6 +13,7 @@ pub struct Config {
     pub syntax_theme: Option<String>,
     pub fonts: FontsConfig,
     pub sizes: SizesConfig,
+    pub spacing: SpacingConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -33,6 +34,16 @@ pub struct SizesConfig {
     pub h4: Option<f32>,
     pub h5: Option<f32>,
     pub h6: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SpacingConfig {
+    pub page_margin: Option<f32>,
+    pub paragraph_gap: Option<f32>,
+    pub list_item_gap: Option<f32>,
+    pub list_indent: Option<f32>,
+    pub line_height: Option<f32>,
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -83,6 +94,13 @@ h3 = 1.3
 h4 = 1.15
 h5 = 1.0
 h6 = 1.0
+
+[spacing]
+page_margin = 0.5
+paragraph_gap = 0.5
+list_item_gap = 0.25
+list_indent = 1.2
+line_height = 1.25
 "#;
 
     fn temp_file(name: &str, contents: &str) -> PathBuf {
@@ -99,6 +117,11 @@ h6 = 1.0
         assert_eq!(config.theme.as_deref(), Some("auto"));
         assert_eq!(config.fonts.mono.as_deref(), Some("IosevkaTermSlab Nerd Font Propo"));
         assert_eq!(config.sizes.h4, Some(1.15));
+        assert_eq!(config.spacing.page_margin, Some(0.5));
+        assert_eq!(config.spacing.paragraph_gap, Some(0.5));
+        assert_eq!(config.spacing.list_item_gap, Some(0.25));
+        assert_eq!(config.spacing.list_indent, Some(1.2));
+        assert_eq!(config.spacing.line_height, Some(1.25));
     }
 
     #[test]

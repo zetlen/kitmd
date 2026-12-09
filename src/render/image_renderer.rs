@@ -139,7 +139,8 @@ impl TextSpan {
 pub struct TextBlockOptions {
     pub width: u32,
     pub padding_x: u32,
-    pub padding_y: u32,
+    pub padding_top: u32,
+    pub padding_bottom: u32,
     pub font_size: f32,
     pub line_height: f32,
     pub background: Rgba<u8>,
@@ -205,7 +206,8 @@ impl TextRenderer {
             .ceil()
             .max(opts.line_height) as u32;
         let height = text_height
-            .saturating_add(opts.padding_y.saturating_mul(2))
+            .saturating_add(opts.padding_top)
+            .saturating_add(opts.padding_bottom)
             .max(1);
 
         let mut image = RgbaImage::from_pixel(opts.width.max(1), height, opts.background);
@@ -232,7 +234,7 @@ impl TextRenderer {
                     fill_rect(
                         image,
                         opts.padding_x as i32 + x0.floor() as i32 - 3,
-                        opts.padding_y as i32 + run.line_top.floor() as i32 + 2,
+                        opts.padding_top as i32 + run.line_top.floor() as i32 + 2,
                         (end - x0).ceil() as u32 + 6,
                         run.line_height.max(1.0).ceil() as u32 - 3,
                         opts.code_background,
@@ -243,7 +245,7 @@ impl TextRenderer {
                 fill_rect(
                     image,
                     opts.padding_x as i32 + x0.floor() as i32 - 3,
-                    opts.padding_y as i32 + run.line_top.floor() as i32 + 2,
+                    opts.padding_top as i32 + run.line_top.floor() as i32 + 2,
                     (end - x0).ceil() as u32 + 6,
                     run.line_height.max(1.0).ceil() as u32 - 3,
                     opts.code_background,
@@ -254,7 +256,7 @@ impl TextRenderer {
 
     fn draw_buffer(&mut self, image: &mut RgbaImage, buffer: &mut Buffer, opts: &TextBlockOptions) {
         let offset_x = opts.padding_x as i32;
-        let offset_y = opts.padding_y as i32;
+        let offset_y = opts.padding_top as i32;
         buffer.draw(
             &mut self.font_system,
             &mut self.swash_cache,
@@ -274,7 +276,7 @@ impl TextRenderer {
 
     fn draw_strikethroughs(&self, image: &mut RgbaImage, buffer: &Buffer, opts: &TextBlockOptions) {
         for run in buffer.layout_runs() {
-            let y = opts.padding_y as i32
+            let y = opts.padding_top as i32
                 + (run.line_top + run.line_height * 0.55).round().max(0.0) as i32;
             let mut start: Option<f32> = None;
             let mut end: f32 = 0.0;
@@ -528,7 +530,8 @@ mod tests {
             &TextBlockOptions {
                 width: 200,
                 padding_x: 8,
-                padding_y: 8,
+                padding_top: 8,
+                padding_bottom: 8,
                 font_size: 16.0,
                 line_height: 22.0,
                 background: theme.background,

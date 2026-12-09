@@ -117,6 +117,13 @@ h3 = 1.3
 h4 = 1.15
 h5 = 1.0
 h6 = 1.0
+
+[spacing]
+page_margin = 0.5
+paragraph_gap = 0.5
+list_item_gap = 0.25
+list_indent = 1.2
+line_height = 1.25
 ```
 
-Fonts can be any installed family. A family that is not installed prints a warning and falls back to the bundled Mona Sans or Monaspace Neon. Set `fonts.mono` to your terminal's font so inline code matches the code blocks printed beside it. Sizes are multipliers: `prose` scales body text, and `h1` to `h6` are relative to body text.
+Fonts can be any installed family. A family that is not installed prints a warning and falls back to the bundled Mona Sans or Monaspace Neon. Set `fonts.mono` to your terminal's font so inline code matches the code blocks printed beside it. Sizes are multipliers: `prose` scales body text, and `h1` to `h6` are relative to body text. Under `[spacing]`, `page_margin`, `paragraph_gap`, `list_item_gap`, and `list_indent` are multiples of the body text size (`0` is allowed for margins and gaps), and `line_height` is a multiple of each block's font size.

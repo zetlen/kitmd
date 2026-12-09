@@ -61,6 +61,29 @@ impl Default for Sizes {
     }
 }
 
+/// Spacing multipliers: horizontal/vertical gaps and list indent are multiples
+/// of the prose font size; `line_height` is a multiple of each block's font size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spacing {
+    pub page_margin: f32,
+    pub paragraph_gap: f32,
+    pub list_item_gap: f32,
+    pub list_indent: f32,
+    pub line_height: f32,
+}
+
+impl Default for Spacing {
+    fn default() -> Self {
+        Self {
+            page_margin: 0.5,
+            paragraph_gap: 0.5,
+            list_item_gap: 0.25,
+            list_indent: 1.2,
+            line_height: 1.25,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     pub cols: u16,
@@ -69,6 +92,7 @@ pub struct Layout {
     pub mono_px: f32,
     pub prose_px: f32,
     pub sizes: Sizes,
+    pub spacing: Spacing,
 }
 
 impl Layout {
@@ -111,6 +135,7 @@ mod tests {
             mono_px: 30.0,
             prose_px: 28.0,
             sizes: Sizes::default(),
+            spacing: Spacing::default(),
         }
     }
 

@@ -25,6 +25,9 @@ use crate::render::{
 const DESIGN_PROSE_PX: f32 = 28.5;
 /// Explicit image widths are read as pixels on a page this wide.
 const DESIGN_PAGE_WIDTH_PX: f32 = 2040.0;
+/// Cap merged painted blocks at a reasonable image height so long documents
+/// without code blocks still split cleanly at block boundaries.
+const MAX_MERGED_BLOCK_HEIGHT_PX: u32 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct MarkdownRenderOptions {
@@ -34,6 +37,7 @@ pub struct MarkdownRenderOptions {
     /// Terminal output leaves the page clear so the terminal's own background shows through.
     pub transparent: bool,
     pub fonts: FontSet,
+    pub max_block_height_px: u32,
 }
 
 impl MarkdownRenderOptions {
@@ -44,6 +48,7 @@ impl MarkdownRenderOptions {
             zoom: 2.0,
             transparent: false,
             fonts,
+            max_block_height_px: MAX_MERGED_BLOCK_HEIGHT_PX,
         }
     }
 
@@ -69,7 +74,16 @@ enum ParagraphUnit {
 
 /// Left margin of painted text, which code printed as terminal text lines up with.
 pub fn page_margin_px(layout: &Layout) -> u32 {
-    (24.0 * layout.prose_px / DESIGN_PROSE_PX).round() as u32
+    (layout.prose_px * layout.spacing.page_margin).round() as u32
+}
+
+/// Caps a terminal image inside the viewport so cursor advancement never
+/// clamps above the bottom of the image, while staying under texture limits.
+pub fn max_terminal_block_height_px(rows: u16, cell_height_px: u32) -> u32 {
+    let max_rows = u32::from(rows.saturating_sub(2).max(1));
+    max_rows
+        .saturating_mul(cell_height_px.max(1))
+        .min(MAX_MERGED_BLOCK_HEIGHT_PX)
 }
 
 /// One unit of output: a painted image, or code printed as terminal text.
@@ -87,14 +101,22 @@ impl std::fmt::Debug for Block {
     }
 }
 
-/// Blocks for the terminal. Every painted block is exactly the page width and
-/// a whole number of cell rows tall, so the terminal shows it without scaling.
+/// Blocks for the terminal. Consecutive painted blocks are merged into one image
+/// before padding to whole cell rows, so individual paragraphs and bullets do not
+/// pay a per-block rounding tax.
 pub fn render_markdown_document(
     input: &str,
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
 ) -> Result<Vec<Block>> {
-    Ok(parse_blocks(input, base_dir, options, true)?.0)
+    let (blocks, renderer) = parse_blocks(input, base_dir, options)?;
+    Ok(coalesce_painted_blocks(
+        blocks,
+        options.layout.page_width_px(),
+        options.layout.cell_height_px,
+        renderer.page_bg(),
+        options.max_block_height_px.max(1),
+    ))
 }
 
 /// One opaque image for a PNG file. Code blocks are painted, because a file
@@ -108,7 +130,7 @@ pub fn render_markdown_document_image(
         transparent: false,
         ..options.clone()
     };
-    let (blocks, mut renderer) = parse_blocks(input, base_dir, &options, false)?;
+    let (blocks, mut renderer) = parse_blocks(input, base_dir, &options)?;
     let mut images: Vec<RgbaImage> = blocks
         .into_iter()
         .map(|block| match block {
@@ -128,14 +150,13 @@ fn render_markdown_blocks(
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
 ) -> Result<Vec<Block>> {
-    Ok(parse_blocks(input, base_dir, options, false)?.0)
+    Ok(parse_blocks(input, base_dir, options)?.0)
 }
 
 fn parse_blocks(
     input: &str,
     base_dir: Option<&Path>,
     options: &MarkdownRenderOptions,
-    pad_rows: bool,
 ) -> Result<(Vec<Block>, MarkdownRenderer)> {
     let arena = Arena::new();
     let input = preprocess_markdown_image_width_syntax(input);
@@ -143,12 +164,62 @@ fn parse_blocks(
     let theme = RenderTheme::for_mode(options.theme);
     let mut renderer =
         MarkdownRenderer::new(options.clone(), theme, base_dir.map(Path::to_path_buf));
-    renderer.pad_rows = pad_rows;
     let mut blocks = Vec::new();
     for child in root.children() {
         renderer.render_block(child, &mut blocks)?;
     }
     Ok((blocks, renderer))
+}
+
+fn coalesce_painted_blocks(
+    blocks: Vec<Block>,
+    width: u32,
+    cell_height_px: u32,
+    background: image::Rgba<u8>,
+    max_height_px: u32,
+) -> Vec<Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut pending: Vec<RgbaImage> = Vec::new();
+    let mut pending_height: u32 = 0;
+
+    let flush = |pending: &mut Vec<RgbaImage>,
+                 pending_height: &mut u32,
+                 out: &mut Vec<Block>| {
+        if pending.is_empty() {
+            return;
+        }
+        let combined = if pending.len() == 1 {
+            pending.pop().unwrap()
+        } else {
+            blocks_to_image(std::mem::take(pending), width, background)
+        };
+        *pending_height = 0;
+        out.push(Block::Painted(pad_rows(
+            combined,
+            cell_height_px,
+            background,
+        )));
+    };
+
+    for block in blocks {
+        match block {
+            Block::Painted(image) => {
+                if !pending.is_empty()
+                    && pending_height.saturating_add(image.height()) > max_height_px
+                {
+                    flush(&mut pending, &mut pending_height, &mut out);
+                }
+                pending_height = pending_height.saturating_add(image.height());
+                pending.push(image);
+            }
+            Block::Code(code) => {
+                flush(&mut pending, &mut pending_height, &mut out);
+                out.push(Block::Code(code));
+            }
+        }
+    }
+    flush(&mut pending, &mut pending_height, &mut out);
+    out
 }
 
 fn pad_rows(image: RgbaImage, cell_height_px: u32, background: image::Rgba<u8>) -> RgbaImage {
@@ -181,8 +252,6 @@ struct Placement {
 
 struct MarkdownRenderer {
     ctx: Placement,
-    /// Terminal output pads every painted block to whole cell rows.
-    pad_rows: bool,
     options: MarkdownRenderOptions,
     theme: RenderTheme,
     base_dir: Option<PathBuf>,
@@ -194,7 +263,6 @@ impl MarkdownRenderer {
         let fonts = options.fonts.clone();
         Self {
             ctx: Placement::default(),
-            pad_rows: false,
             options,
             theme,
             base_dir,
@@ -231,7 +299,8 @@ impl MarkdownRenderer {
 
     /// One list level, rounded to whole cells so code in an item lines up with its text.
     fn list_indent_px(&self) -> u32 {
-        u32::from(self.options.layout.indent_cols(self.px(46))) * self.cell_width()
+        let raw = self.gap_px(self.options.layout.spacing.list_indent).max(1);
+        u32::from(self.options.layout.indent_cols(raw)) * self.cell_width()
     }
 
     fn inset_px(&self) -> u32 {
@@ -242,14 +311,8 @@ impl MarkdownRenderer {
         blocks.push(Block::Painted(self.place(image)));
     }
 
-    /// Pads to whole rows when printing to a terminal, moves the block right by
-    /// the current inset, and draws one bar per enclosing quote.
+    /// Moves the block right by the current inset and draws one bar per enclosing quote.
     fn place(&self, image: RgbaImage) -> RgbaImage {
-        let image = if self.pad_rows {
-            pad_rows(image, self.options.layout.cell_height_px, self.page_bg())
-        } else {
-            image
-        };
         let inset = self.inset_px();
         if inset == 0 {
             return image;
@@ -297,8 +360,21 @@ impl MarkdownRenderer {
         (design_size + 2.0) * 1.5 * self.scale()
     }
 
-    fn line_px(&self, design_line_height: f32) -> f32 {
-        design_line_height * 1.5 * self.scale()
+    fn page_margin_px(&self) -> u32 {
+        page_margin_px(&self.options.layout)
+    }
+
+    fn gap_px(&self, em: f32) -> u32 {
+        (self.options.layout.prose_px * em).round() as u32
+    }
+
+    fn split_gap(gap: u32) -> (u32, u32) {
+        let top = gap / 2;
+        (top, gap - top)
+    }
+
+    fn line_height_for(&self, font_size: f32) -> f32 {
+        font_size * self.options.layout.spacing.line_height
     }
 
     /// Inline code is drawn this much larger than the text around it, so in a
@@ -317,7 +393,9 @@ impl MarkdownRenderer {
     }
 
     fn content_width(&self) -> u32 {
-        self.page_width().saturating_sub(self.px(48)).max(120)
+        self.page_width()
+            .saturating_sub(self.page_margin_px().saturating_mul(2))
+            .max(120)
     }
 
     fn render_block<'a>(
@@ -338,12 +416,14 @@ impl MarkdownRenderer {
                     span.style.bold = true;
                 }
                 let font_size = self.options.layout.heading_px(heading.level);
+                let para_gap = self.options.layout.spacing.paragraph_gap;
                 let image = self.text_block(
                     spans,
                     font_size,
-                    font_size * 1.28,
-                    self.px(22),
-                    self.px(10),
+                    self.line_height_for(font_size),
+                    self.page_margin_px(),
+                    self.gap_px(para_gap * 0.9),
+                    self.gap_px(para_gap * 0.35),
                     true,
                 );
                 self.push_painted(blocks, image);
@@ -506,23 +586,29 @@ impl MarkdownRenderer {
             let options = self.list_text_options();
             return self.text.render_text_block(&normalize_spans(spans), &options);
         }
+        let font_size = self.options.layout.prose_px;
+        let (pad_top, pad_bottom) =
+            Self::split_gap(self.gap_px(self.options.layout.spacing.paragraph_gap));
         self.text_block(
             spans,
-            self.font_px(17.0),
-            self.line_px(25.0),
-            self.px(24),
-            self.px(12),
+            font_size,
+            self.line_height_for(font_size),
+            self.page_margin_px(),
+            pad_top,
+            pad_bottom,
             false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn text_block(
         &mut self,
         spans: Vec<TextSpan>,
         font_size: f32,
         line_height: f32,
         padding_x: u32,
-        padding_y: u32,
+        padding_top: u32,
+        padding_bottom: u32,
         heading: bool,
     ) -> RgbaImage {
         self.text.render_text_block(
@@ -530,7 +616,8 @@ impl MarkdownRenderer {
             &TextBlockOptions {
                 width: self.page_width(),
                 padding_x,
-                padding_y,
+                padding_top,
+                padding_bottom,
                 font_size,
                 line_height,
                 background: self.page_bg(),
@@ -546,12 +633,16 @@ impl MarkdownRenderer {
 
     /// List items are drawn tighter and slightly smaller than paragraphs.
     fn list_text_options(&self) -> TextBlockOptions {
+        let font_size = self.font_px(16.0);
+        let (padding_top, padding_bottom) =
+            Self::split_gap(self.gap_px(self.options.layout.spacing.list_item_gap));
         TextBlockOptions {
             width: self.page_width(),
-            padding_x: self.px(24),
-            padding_y: self.px(4),
-            font_size: self.font_px(16.0),
-            line_height: self.line_px(22.0),
+            padding_x: self.page_margin_px(),
+            padding_top,
+            padding_bottom,
+            font_size,
+            line_height: self.line_height_for(font_size),
             background: self.page_bg(),
             default_color: self.text_color(),
             link_color: self.theme.link,
@@ -564,14 +655,16 @@ impl MarkdownRenderer {
 
     fn code_block(&mut self, literal: &str) -> RgbaImage {
         let spans = code_block_spans(literal);
+        let font_size = self.font_px(15.0);
         self.text.render_text_block(
             &spans,
             &TextBlockOptions {
                 width: self.page_width(),
-                padding_x: self.px(24),
-                padding_y: self.px(14),
-                font_size: self.font_px(15.0),
-                line_height: self.line_px(22.0),
+                padding_x: self.page_margin_px(),
+                padding_top: self.px(10),
+                padding_bottom: self.px(10),
+                font_size,
+                line_height: self.line_height_for(font_size),
                 background: self.theme.code_bg,
                 default_color: self.theme.text,
                 link_color: self.theme.link,
@@ -584,12 +677,19 @@ impl MarkdownRenderer {
     }
 
     fn rule_block(&self) -> RgbaImage {
-        let mut canvas = Canvas::new(self.page_width(), self.px(24), self.page_bg());
+        let thickness = self.px(2).max(1);
+        let (pad_top, pad_bottom) =
+            Self::split_gap(self.gap_px(self.options.layout.spacing.paragraph_gap).max(self.px(8)));
+        let mut canvas = Canvas::new(
+            self.page_width(),
+            pad_top + thickness + pad_bottom,
+            self.page_bg(),
+        );
         canvas.fill_rect(
-            self.px(24) as i32,
-            self.px(11) as i32,
+            self.page_margin_px() as i32,
+            pad_top as i32,
             self.content_width(),
-            self.px(2).max(1),
+            thickness,
             self.theme.border,
         );
         canvas.into_image()
@@ -629,14 +729,16 @@ impl MarkdownRenderer {
             let mut row_height = 0u32;
             for col in 0..column_count {
                 let spans = row.get(col).cloned().unwrap_or_default();
+                let font_size = self.font_px(14.0);
                 let cell = self.text.render_text_block(
                     &normalize_spans(spans),
                     &TextBlockOptions {
                         width: widths[col],
                         padding_x: self.px(8),
-                        padding_y: self.px(7),
-                        font_size: self.font_px(14.0),
-                        line_height: self.line_px(20.0),
+                        padding_top: self.px(5),
+                        padding_bottom: self.px(5),
+                        font_size,
+                        line_height: self.line_height_for(font_size),
                         background: if rendered_rows.is_empty() {
                             self.theme.table_header_bg
                         } else {
@@ -646,8 +748,8 @@ impl MarkdownRenderer {
                         link_color: self.theme.link,
                         code_color: self.theme.code_text,
                         code_background: self.theme.code_bg,
-                heading: false,
-                code_scale: self.code_scale(),
+                        heading: false,
+                        code_scale: self.code_scale(),
                     },
                 );
                 row_height = row_height.max(cell.height());
@@ -658,13 +760,15 @@ impl MarkdownRenderer {
         }
 
         let table_width: u32 = widths.iter().sum::<u32>() + column_count as u32 + 1;
-        let left = self.px(24) as i32;
+        let left = self.page_margin_px() as i32;
+        let (pad_top, pad_bottom) =
+            Self::split_gap(self.gap_px(self.options.layout.spacing.paragraph_gap));
         let mut canvas = Canvas::new(
             self.page_width(),
-            table_height + self.px(16),
+            table_height + pad_top + pad_bottom,
             self.page_bg(),
         );
-        let mut y = self.px(8) as i32;
+        let mut y = pad_top as i32;
         canvas.fill_rect(left, y, table_width, table_height, self.page_bg());
         canvas.stroke_rect(left, y, table_width, table_height, self.theme.border);
         y += 1;
@@ -707,13 +811,16 @@ impl MarkdownRenderer {
     }
 
     fn framed_image_block(&self, image: RgbaImage) -> RgbaImage {
+        let (pad_top, pad_bottom) =
+            Self::split_gap(self.gap_px(self.options.layout.spacing.paragraph_gap));
         let mut canvas = Canvas::new(
             self.page_width(),
-            image.height().saturating_add(self.px(18)),
+            image.height().saturating_add(pad_top + pad_bottom),
             self.page_bg(),
         );
-        let x = self.px(24) as i32 + (self.content_width().saturating_sub(image.width()) / 2) as i32;
-        canvas.overlay(x, self.px(9) as i32, &image);
+        let x = self.page_margin_px() as i32
+            + (self.content_width().saturating_sub(image.width()) / 2) as i32;
+        canvas.overlay(x, pad_top as i32, &image);
         canvas.into_image()
     }
 
@@ -738,14 +845,16 @@ impl MarkdownRenderer {
                 },
             },
         ];
+        let font_size = self.font_px(15.0);
         self.text.render_text_block(
             &text,
             &TextBlockOptions {
                 width: self.page_width(),
-                padding_x: self.px(24),
-                padding_y: self.px(12),
-                font_size: self.font_px(15.0),
-                line_height: self.line_px(21.0),
+                padding_x: self.page_margin_px(),
+                padding_top: self.px(10),
+                padding_bottom: self.px(10),
+                font_size,
+                line_height: self.line_height_for(font_size),
                 background: self.theme.error_bg,
                 default_color: self.theme.error_text,
                 link_color: self.theme.link,
@@ -1295,7 +1404,10 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::render::{image_renderer::RenderedImage, layout::Sizes};
+    use crate::render::{
+        image_renderer::RenderedImage,
+        layout::{Sizes, Spacing},
+    };
 
     fn layout(cols: u16) -> Layout {
         Layout {
@@ -1305,6 +1417,7 @@ mod tests {
             mono_px: 30.0,
             prose_px: 28.5,
             sizes: Sizes::default(),
+            spacing: Spacing::default(),
         }
     }
 
@@ -1315,6 +1428,7 @@ mod tests {
             zoom: 2.0,
             transparent: false,
             fonts: FontSet::bundled(),
+            max_block_height_px: MAX_MERGED_BLOCK_HEIGHT_PX,
         }
     }
 
@@ -1419,10 +1533,188 @@ mod tests {
 
     #[test]
     fn a_nested_list_item_is_its_own_block_and_indented_further() {
-        let blocks = render_markdown_document("- two\n  - nested\n", None, &transparent_opts()).unwrap();
+        let blocks = render_markdown_blocks("- two\n  - nested\n", None, &transparent_opts()).unwrap();
         let images = painted(&blocks);
         assert_eq!(images.len(), 2, "{blocks:?}");
         assert!(first_ink_x(images[1]) > first_ink_x(images[0]));
+    }
+
+    #[test]
+    fn consecutive_painted_blocks_merge_without_per_item_row_padding() {
+        let blocks = render_markdown_document(
+            "- one\n- two\n- three\n- four\n",
+            None,
+            &transparent_opts(),
+        )
+        .unwrap();
+        let images = painted(&blocks);
+        assert_eq!(images.len(), 1, "{blocks:?}");
+        let height = images[0].height();
+        assert_eq!(height % 38, 0, "height {height}");
+        assert!(height <= 5 * 38, "expected merged bullets <= 5 rows, got {height}");
+    }
+
+    #[test]
+    fn coalesce_splits_tall_runs_at_block_boundaries() {
+        let mk = |h: u32| Block::Painted(RgbaImage::from_pixel(20, h, rgba(1, 2, 3, 255)));
+        let split = coalesce_painted_blocks(
+            vec![mk(40), mk(40), mk(40)],
+            20,
+            10,
+            rgba(0, 0, 0, 0),
+            100,
+        );
+        let imgs = painted(&split);
+        assert_eq!(imgs.len(), 2, "{split:?}");
+        assert_eq!(imgs[0].height(), 80);
+        assert_eq!(imgs[1].height(), 40);
+
+        let oversized = coalesce_painted_blocks(
+            vec![mk(150)],
+            20,
+            10,
+            rgba(0, 0, 0, 0),
+            100,
+        );
+        let imgs = painted(&oversized);
+        assert_eq!(imgs.len(), 1, "{oversized:?}");
+        assert_eq!(imgs[0].height(), 150);
+    }
+
+    #[test]
+    fn max_terminal_block_height_stays_within_viewport_and_ceiling() {
+        assert_eq!(max_terminal_block_height_px(30, 38), 28 * 38);
+        assert_eq!(max_terminal_block_height_px(2, 38), 38);
+        assert_eq!(
+            max_terminal_block_height_px(200, 38),
+            MAX_MERGED_BLOCK_HEIGHT_PX
+        );
+
+        let options = MarkdownRenderOptions {
+            max_block_height_px: 80,
+            ..transparent_opts()
+        };
+        let blocks = render_markdown_document(
+            "- one\n- two\n- three\n- four\n",
+            None,
+            &options,
+        )
+        .unwrap();
+        let images = painted(&blocks);
+        assert!(images.len() > 1, "expected small max_block_height_px to split blocks: {blocks:?}");
+    }
+
+    #[test]
+    fn spacing_config_controls_margins_gaps_and_line_height() {
+        let with_spacing = |spacing: Spacing| {
+            let mut o = transparent_opts();
+            o.layout.spacing = spacing;
+            o
+        };
+
+        let tight_margin = render_markdown_blocks(
+            "Hello",
+            None,
+            &with_spacing(Spacing {
+                page_margin: 0.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        let wide_margin = render_markdown_blocks(
+            "Hello",
+            None,
+            &with_spacing(Spacing {
+                page_margin: 2.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        assert!(first_ink_x(painted(&wide_margin)[0]) > first_ink_x(painted(&tight_margin)[0]));
+
+        let tight_para = render_markdown_blocks(
+            "first\n\nsecond\n",
+            None,
+            &with_spacing(Spacing {
+                paragraph_gap: 0.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        let wide_para = render_markdown_blocks(
+            "first\n\nsecond\n",
+            None,
+            &with_spacing(Spacing {
+                paragraph_gap: 2.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        let height_sum = |blocks: Vec<Block>| -> u32 {
+            painted(&blocks).iter().map(|i| i.height()).sum()
+        };
+        assert!(height_sum(wide_para) > height_sum(tight_para));
+
+        let tight_list = render_markdown_blocks(
+            "- a\n- b\n",
+            None,
+            &with_spacing(Spacing {
+                list_item_gap: 0.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        let wide_list = render_markdown_blocks(
+            "- a\n- b\n",
+            None,
+            &with_spacing(Spacing {
+                list_item_gap: 1.5,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        assert!(height_sum(wide_list) > height_sum(tight_list));
+
+        let tight_indent = render_markdown_blocks(
+            "- a\n  - b\n",
+            None,
+            &with_spacing(Spacing {
+                list_indent: 0.5,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        let wide_indent = render_markdown_blocks(
+            "- a\n  - b\n",
+            None,
+            &with_spacing(Spacing {
+                list_indent: 4.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        assert!(first_ink_x(painted(&wide_indent)[1]) > first_ink_x(painted(&tight_indent)[1]));
+
+        let wrapped = "one two three four five six seven eight nine ten eleven twelve";
+        let tight_line = render_markdown_blocks(
+            wrapped,
+            None,
+            &with_spacing(Spacing {
+                line_height: 1.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        let wide_line = render_markdown_blocks(
+            wrapped,
+            None,
+            &with_spacing(Spacing {
+                line_height: 2.0,
+                ..Spacing::default()
+            }),
+        )
+        .unwrap();
+        assert!(height_sum(wide_line) > height_sum(tight_line));
     }
 
     #[test]
@@ -1629,7 +1921,7 @@ mod tests {
         // 100 px on the 2040 px reference page is 21 px on this 420 px page.
         let block = renderer.image_block("one.png", "", Some(100));
         assert_eq!(block.width(), 420);
-        assert_eq!(block.height(), 42 + 18);
+        assert_eq!(block.height(), 42 + 14);
 
         let _ = fs::remove_file(file);
         let _ = fs::remove_dir(dir);
